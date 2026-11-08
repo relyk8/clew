@@ -104,3 +104,62 @@ def branch_side_values(
     # contains, unknown, and anything unrecognized: not a numeric test on
     # the output.
     return None
+
+
+def constant_operand(
+    operand_a: str | None, operand_b: str | None, output_value: int | None
+) -> tuple[int, bool] | None:
+    """Attribute which operand of a comparison is the constant.
+
+    `operand_a` and `operand_b` arrive as lowercase hex strings like
+    "0x1f", or None when the operand was absent or an unresolved memory
+    read. `output_value` is the call's own observed output, used to tell
+    the API's output from the detection criterion.
+
+    Returns `(threshold, self_test)` ready to hand to branch_side_values,
+    or None when the constant cannot be attributed. `threshold` is an
+    int; `self_test` is True when the comparison tested the output
+    against itself (`test eax, eax`), where the recorded constant is not
+    a threshold at all.
+    """
+
+    def parse(operand: str | None) -> int | None:
+        # A string that is not parseable hex is treated as absent, the
+        # same as a None operand, rather than raising.
+        if not isinstance(operand, str):
+            return None
+        try:
+            return int(operand, 16)
+        except ValueError:
+            return None
+
+    a = parse(operand_a)
+    b = parse(operand_b)
+
+    # Rule 1: an unreadable operand cannot be attributed, and guessing
+    # from the other one would silently invent a threshold.
+    if a is None or b is None:
+        return None
+
+    # Rule 2: both operands parse to the same int -- `test eax, eax`,
+    # where the recorded constant is not a threshold at all.
+    if a == b:
+        return (a, True)
+
+    # Rule 3: without the call's own output there is nothing to match
+    # against, so attribution is impossible rather than merely uncertain.
+    if output_value is None:
+        return None
+
+    # Rule 4: the operand equal to the observed output is the output; the
+    # other one is the constant the check tests against.
+    if a == output_value:
+        return (b, False)
+    if b == output_value:
+        return (a, False)
+
+    # Rule 5: the comparison is bound to this call site by proximity, not
+    # by dataflow, so a comparison on neither operand is most likely
+    # about some other value and must not be read as this check's
+    # threshold.
+    return None
