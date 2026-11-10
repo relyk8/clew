@@ -813,3 +813,99 @@ def test_no_module_table_disables_scoping():
                                                     retval=1)]))
     produced = [c for c in record["candidates"] if c["api_resolution"] == "runtime"]
     assert produced
+
+
+# --- S17: clean-state return (retarget_to) from the bound comparison ---------
+
+
+def _retval_record_with_value(value, csva="0x00401000"):
+    """A return-value candidate already carrying an observed return, which is the
+    state merge_observed_calls leaves before the temporal pass runs."""
+    return {
+        "candidates": [
+            {
+                "call_site_va": csva,
+                "function_va": "0x00400f00",
+                "api_name": "GetTickCount",
+                "api_resolution": "runtime",
+                "parameter_index": -1,
+                "comparison_operator": "unknown",
+                "candidate_values": [
+                    {"value": value, "represents": "unknown", "retarget_to": None,
+                     "confidence": 0.9, "source_channels": ["drio"]}
+                ],
+                "evidence": {"channels": ["drio"], "cmp_operand_a": None,
+                             "cmp_operand_b": None},
+            }
+        ]
+    }
+
+
+def test_return_value_retarget_filled_from_a_less_than_comparison():
+    """A `return < 0x50` check: the clean return is 0x50, so retarget_to is 0x50
+    while the observed dirty return stays as value."""
+    from clew.channels.cape.correlate import merge_temporal_comparisons
+    from clew.channels.cape.drtrace_parse import Trace
+
+    record = _retval_record_with_value(0x30)
+    trace = Trace(
+        calls=[_call(api="GetTickCount", site=0x401005, seq=10, retval=0x30)],
+        comparisons=[_cmp_at(seq=12, jcc="jl", a=0x30, b=0x50)],
+    )
+    merge_temporal_comparisons(record, trace)
+
+    (cv,) = record["candidates"][0]["candidate_values"]
+    assert record["candidates"][0]["comparison_operator"] == "less_than"
+    assert cv["value"] == 0x30
+    assert cv["retarget_to"] == 0x50
+
+
+def test_return_value_retarget_for_a_mask_self_test():
+    """`test eax, eax` is a boolean flag check: the clean return is 0."""
+    from clew.channels.cape.correlate import merge_temporal_comparisons
+    from clew.channels.cape.drtrace_parse import Trace
+
+    record = _retval_record_with_value(0x1)
+    trace = Trace(
+        calls=[_call(api="IsDebuggerPresent", site=0x401005, seq=10, retval=0x1)],
+        comparisons=[_cmp_at(seq=12, opcode="test", jcc="jz", a=0x1, b=0x1)],
+    )
+    merge_temporal_comparisons(record, trace)
+
+    (cv,) = record["candidates"][0]["candidate_values"]
+    assert cv["value"] == 0x1
+    assert cv["retarget_to"] == 0
+
+
+def test_return_value_retarget_skipped_when_operator_unknown():
+    """A cmp whose consuming jcc was not attributed stays unknown, so no numeric
+    pair can be derived and retarget_to is left alone."""
+    from clew.channels.cape.correlate import merge_temporal_comparisons
+    from clew.channels.cape.drtrace_parse import Trace
+
+    record = _retval_record_with_value(0x30)
+    trace = Trace(
+        calls=[_call(api="GetTickCount", site=0x401005, seq=10, retval=0x30)],
+        comparisons=[_cmp_at(seq=12, opcode="cmp", jcc=None, a=0x30, b=0x50)],
+    )
+    merge_temporal_comparisons(record, trace)
+
+    (cv,) = record["candidates"][0]["candidate_values"]
+    assert cv["retarget_to"] is None
+
+
+def test_return_value_retarget_skipped_when_return_not_observed():
+    """A static-only retval candidate (no observed return) gets its comparison
+    bound but has nothing to carry retarget_to, and does not crash."""
+    from clew.channels.cape.correlate import merge_temporal_comparisons
+    from clew.channels.cape.drtrace_parse import Trace
+
+    record = _retval_record()
+    trace = Trace(
+        calls=[_call(api="GetTickCount", site=0x401005, seq=10, retval=0x30)],
+        comparisons=[_cmp_at(seq=12, jcc="jl", a=0x30, b=0x50)],
+    )
+    merge_temporal_comparisons(record, trace)
+
+    assert record["candidates"][0]["candidate_values"] == []
+    assert record["candidates"][0]["comparison_operator"] == "less_than"

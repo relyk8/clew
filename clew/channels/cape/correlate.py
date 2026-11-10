@@ -31,6 +31,8 @@ from __future__ import annotations
 
 import logging
 
+from clew.branch_values import branch_side_values, constant_operand
+
 from .cmplog_parse import CmpRecord
 
 logger = logging.getLogger(__name__)
@@ -637,6 +639,33 @@ def _next_call_seq(trace) -> dict[int, list[int]]:
     return starts
 
 
+def _fill_return_retarget(candidate: dict, top: dict, retval: int | None) -> None:
+    """Set retarget_to on a return-value candidate from its bound comparison.
+
+    The top comparison says which output value fires the check and which does
+    not. `constant_operand` picks the detection threshold using the call's own
+    observed return, and `branch_side_values` turns (operator, threshold) into
+    (fires, does_not_fire). does_not_fire is the clean-state return a fuzzer
+    would retarget the API to, so it fills retarget_to on the candidate_value
+    holding the observed (dirty-state) return. The candidate is left untouched
+    when the constant cannot be attributed, the operator is not a numeric test
+    on the output, or the observed return is not among its recorded values --
+    static-only candidates included, whose return was never seen this run.
+    """
+    attributed = constant_operand(top["cmp_operand_a"], top["cmp_operand_b"], retval)
+    if attributed is None:
+        return
+    threshold, self_test = attributed
+    pair = branch_side_values(top["comparison_operator"], threshold, self_test=self_test)
+    if pair is None:
+        return
+    _fires, does_not_fire = pair
+    for entry in candidate.get("candidate_values", []):
+        if entry.get("value") == retval and entry.get("retarget_to") is None:
+            entry["retarget_to"] = does_not_fire
+            return
+
+
 def merge_temporal_comparisons(
     record: dict,
     trace,
@@ -741,6 +770,9 @@ def merge_temporal_comparisons(
         candidate["comparison_operator"] = top["comparison_operator"]
         candidate.setdefault("evidence", {})["cmp_operand_a"] = top["cmp_operand_a"]
         candidate["evidence"]["cmp_operand_b"] = top["cmp_operand_b"]
+
+        if candidate.get("parameter_index") == -1:
+            _fill_return_retarget(candidate, top, call.retval)
 
     logger.info(
         "correlate: temporal join bound %d comparisons to a traced API return, "
