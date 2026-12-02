@@ -97,6 +97,48 @@ def test_capped_notice_is_surfaced_not_swallowed():
     assert (notice.api, notice.site, notice.after) == ("GetTickCount", 0x00412345, 64)
 
 
+def test_comparison_bound_markers_are_surfaced_with_their_true_hit_counts():
+    """The bound discards repetition, so the markers carry what the stream lost.
+
+    Two distinct lines, because they survive different failures. `vcapped` is
+    flushed when a site first saturates and is all that remains if CAPE kills
+    the analysis on timeout; `cmphits` is the thread-exit summary and carries
+    the final counts. A site at its limit is otherwise indistinguishable from
+    one that genuinely only ever compared against that many values.
+    """
+    log = """\
+# drtrace v1 pid=1 tid=1
+# vcapped pc=0x00402000 after 70 hits 64 distinct
+T1 pc=0x00402000 cmp seq=5 src0=reg:eax=0x1 src1=imm=0x2
+# cmphits pc=0x00402000 hits=55808 distinct=64
+"""
+    trace = _parse(log)
+    transition, final = trace.cmp_capped
+    assert (transition.pc, transition.hits, transition.distinct) == (0x00402000, 70, 64)
+    assert transition.final is False
+    assert (final.pc, final.hits, final.distinct) == (0x00402000, 55808, 64)
+    assert final.final is True
+    # The record between them still parses: a marker line is not a terminator.
+    assert len(trace.comparisons) == 1
+
+
+def test_a_hit_cap_marker_does_not_parse_as_a_comparison_bound_marker():
+    """`capped` and `vcapped` differ by one character and mean different things.
+
+    One reports an (API, call site) pair that stopped logging calls, the other a
+    comparison site that stopped logging operands. Keeping them apart matters
+    because they are read by different consumers.
+    """
+    trace = _parse(
+        "# capped api=GetTickCount site=0x00401000 after 64\n"
+        "# vcapped pc=0x00402000 after 70 hits 64 distinct\n"
+    )
+    assert len(trace.capped) == 1
+    assert len(trace.cmp_capped) == 1
+    assert trace.capped[0].api == "GetTickCount"
+    assert trace.cmp_capped[0].pc == 0x00402000
+
+
 def test_nested_calls_pair_innermost_first():
     """One wrapped API calling another must pair by nesting, not nearest match.
 

@@ -50,6 +50,18 @@ _R_RE = re.compile(
     r"\s+rv=(0x[0-9a-fA-F]+)(.*)$"
 )
 _CAPPED_RE = re.compile(r"^#\s*capped\s+api=(\w{1,64})\s+site=(0x[0-9a-fA-F]+)\s+after\s+(\d+)")
+# The comparison bound's two markers. `vcapped` is written when a site first
+# saturates and is flushed immediately, so it survives a timeout-kill;
+# `cmphits` is the per-site summary written at thread exit and carries the final
+# counts. Both are needed: a site sitting at its limit is otherwise
+# indistinguishable from one that genuinely only ever compared against that many
+# values, and the hit count is what separates a timing loop from a flag check.
+_VCAPPED_RE = re.compile(
+    r"^#\s*vcapped\s+pc=(0x[0-9a-fA-F]+)\s+after\s+(\d+)\s+hits\s+(\d+)\s+distinct"
+)
+_CMPHITS_RE = re.compile(
+    r"^#\s*cmphits\s+pc=(0x[0-9a-fA-F]+)\s+hits=(\d+)\s+distinct=(\d+)"
+)
 
 # a<i>=0x<hex>  -- one raw argument slot.
 _ARG_RE = re.compile(r"\ba(\d+)=(0x[0-9a-fA-F]+)")
@@ -120,6 +132,22 @@ class ApiCall:
 
 
 @dataclass(frozen=True)
+class CmpCapNotice:
+    """A comparison site whose records were bounded by the client.
+
+    `hits` is the true execution count at `pc`, which the record stream no
+    longer carries because repetition past the bound is not written. `final` is
+    True for the thread-exit summary and False for the first-saturation marker,
+    which is the one that survives a timeout-kill.
+    """
+
+    pc: int
+    hits: int
+    distinct: int
+    final: bool
+
+
+@dataclass(frozen=True)
 class CappedNotice:
     """A (API, call site) pair that hit the client's per-site logging cap.
 
@@ -140,6 +168,7 @@ class Trace:
     calls: list[ApiCall] = field(default_factory=list)
     comparisons: list[CmpRecord] = field(default_factory=list)
     capped: list[CappedNotice] = field(default_factory=list)
+    cmp_capped: list[CmpCapNotice] = field(default_factory=list)
 
     def main_module(self, sample_name: str | None = None) -> ModuleRecord | None:
         """The sample's own module, whose base is what PCs rebase against.
@@ -204,6 +233,28 @@ def parse_drtrace_lines(lines: Iterable[str], max_records: int | None = None) ->
             if m:
                 trace.capped.append(
                     CappedNotice(api=m.group(1), site=int(m.group(2), 16), after=int(m.group(3)))
+                )
+                continue
+            m = _VCAPPED_RE.match(stripped)
+            if m:
+                trace.cmp_capped.append(
+                    CmpCapNotice(
+                        pc=int(m.group(1), 16),
+                        hits=int(m.group(2)),
+                        distinct=int(m.group(3)),
+                        final=False,
+                    )
+                )
+                continue
+            m = _CMPHITS_RE.match(stripped)
+            if m:
+                trace.cmp_capped.append(
+                    CmpCapNotice(
+                        pc=int(m.group(1), 16),
+                        hits=int(m.group(2)),
+                        distinct=int(m.group(3)),
+                        final=True,
+                    )
                 )
             continue
 
@@ -343,6 +394,7 @@ def parse_drtrace_files(paths: Iterable[Path], max_records: int | None = None) -
         merged.calls.extend(part.calls)
         merged.comparisons.extend(part.comparisons)
         merged.capped.extend(part.capped)
+        merged.cmp_capped.extend(part.cmp_capped)
 
     merged.modules.sort(key=lambda m: m.seq)
     merged.calls.sort(key=lambda c: c.seq)
