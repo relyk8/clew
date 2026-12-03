@@ -158,11 +158,14 @@ def grade_candidate(expected: dict, actual: Optional[dict]) -> CandidateGrade:
         note = "" if ok is not None else ("not in the oracle record" if e is None else "")
         fields.append(FieldVerdict(f, ok, e, a, note))
 
-    # parameter_index (bridge-owned)
+    # parameter_index (bridge-owned). Through _field_ok for the same reason as
+    # the structural fields: absent on both sides is not agreement. Note 0 is a
+    # legitimate value here, which is why _field_ok tests `is None` rather than
+    # falsiness.
     fields.append(
         FieldVerdict(
             "parameter_index",
-            expected.get("parameter_index") == actual.get("parameter_index"),
+            _field_ok(expected.get("parameter_index"), actual.get("parameter_index")),
             expected.get("parameter_index"),
             actual.get("parameter_index"),
         )
