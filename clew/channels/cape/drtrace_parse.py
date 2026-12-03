@@ -381,7 +381,46 @@ def parse_drtrace_lines(lines: Iterable[str], max_records: int | None = None) ->
                 # calls. In sequence it is not: the second arrives while the
                 # first is still in flight on this thread, with no return
                 # between them, and two genuine calls cannot overlap that way.
-                if any(e["api"] == entry["api"] and e["site"] == entry["site"] for e in stack):
+                #
+                # That premise needs the adjacency it names, and the test did
+                # not require it. A forwarder's second pre-callback fires
+                # immediately, so its record is the very next one; a genuine
+                # second call has at least the first call's own records between
+                # them. Matching any entry anywhere on the stack with no
+                # adjacency check meant a call whose R never arrived left a
+                # stale entry that swallowed the next genuine call at that
+                # (api, site) -- and the next R then popped the stale entry, so
+                # the first call was reported as having returned while carrying
+                # the SECOND call's return value and out-parameters. A missing R
+                # is not hypothetical: the client writes it only when wrapcxt is
+                # non-NULL, and that is NULL while drwrap unwinds an exception,
+                # which a sample triggers at will by handing a bad pointer to a
+                # wrapped API. Truncation and the timeout-kill do the same at the
+                # tail. Once an entry is stuck, every later call at that
+                # (api, site) on that thread is swallowed too.
+                #
+                # Adjacency alone does not separate the two cases, because a
+                # call that threw immediately has nothing between its C and the
+                # next one either. What does separate them is that a forwarder
+                # hop is ONE call reported twice, so its arguments are identical
+                # by construction, while a second genuine call almost always
+                # carries different ones. Requiring innermost, adjacent AND
+                # argument-identical leaves only one residue: a loop calling the
+                # same API from the same site with identical arguments where the
+                # first iteration's R never arrived.
+                #
+                # The client already suppresses forwarder hops itself, keyed on
+                # what is open per thread (drclient/inflight.h), so this is a
+                # safety net for a log the client's own dedup did not cover --
+                # an older client, or one whose per-thread allocation failed.
+                if (
+                    stack
+                    and stack[-1]["api"] == entry["api"]
+                    and stack[-1]["site"] == entry["site"]
+                    and entry["seq"] == stack[-1]["seq"] + 1
+                    and stack[-1]["args"] == entry["args"]
+                    and stack[-1]["arg_strings"] == entry["arg_strings"]
+                ):
                     forwarder_hops += 1
                     continue
                 stack.append(entry)

@@ -475,3 +475,55 @@ def test_the_budget_is_charged_in_lines_not_in_surviving_records():
     trace = parse_drtrace_lines(log.splitlines(), max_records=0)
     assert len(trace.calls) == 10, "ten pairs yield ten calls"
     assert trace.records_consumed == 20, "but cost twenty charged lines"
+
+
+def test_a_call_whose_return_never_arrived_does_not_swallow_the_next_one():
+    """The forwarder collapse matched any stack entry with no adjacency or
+    argument test, so a stale entry ate the next genuine call.
+
+    The client writes an R record only when wrapcxt is non-NULL, and it is
+    NULL while drwrap unwinds an exception -- which a sample triggers at will
+    by handing a bad pointer to a wrapped API. Truncation and the timeout-kill
+    do the same at the tail. The next R then popped the stale entry, so the
+    first call was reported as having returned while carrying the SECOND
+    call's return value and out-parameters, and every later call at that
+    (api, site) on the thread was swallowed too.
+    """
+    log = (
+        "# drtrace v1 pid=1 tid=7\n"
+        f"C seq=1 T7 api=RegQueryValueExA site=0x401000 a0=0x10 a1=0xAAAA s1=A:{_hex('Key1')}\n"
+        f"C seq=2 T7 api=RegQueryValueExA site=0x401000 a0=0x10 a1=0xBBBB s1=A:{_hex('Key2')}\n"
+        f"R seq=3 T7 api=RegQueryValueExA site=0x401000 rv=0x0 o1=A:{_hex('RealValue')}\n"
+    )
+    calls = _parse(log).calls
+    assert len(calls) == 2, "the second genuine call was swallowed"
+    first, second = calls
+    assert first.arg_strings[1] == "Key1"
+    assert first.returned is False, "a call with no R must not be reported as returned"
+    assert first.out_strings == {}, "it must not carry another call's out-parameter"
+    assert second.arg_strings[1] == "Key2"
+    assert second.out_strings[1] == "RealValue"
+
+
+def test_a_real_forwarder_hop_still_collapses_to_one_call():
+    """One application call firing two pre-callbacks reports the same site and
+    the SAME arguments, because it is one call. That is what separates it from
+    a second genuine call, and the collapse must still catch it."""
+    log = (
+        "# drtrace v1 pid=1 tid=7\n"
+        "C seq=1 T7 api=RegOpenKeyExW site=0x401000 a0=0x1\n"
+        "C seq=2 T7 api=RegOpenKeyExW site=0x401000 a0=0x1\n"
+        "R seq=3 T7 api=RegOpenKeyExW site=0x401000 rv=0x0\n"
+    )
+    (call,) = _parse(log).calls
+    assert call.returned is True
+
+
+def test_a_loop_at_one_site_still_counts_every_iteration():
+    """The collapse must never turn a loop into a single call."""
+    log = "# drtrace v1 pid=1 tid=7\n" + "".join(
+        f"C seq={2 * i + 1} T7 api=NtOpenKey site=0x401000 a0=0x{i}\n"
+        f"R seq={2 * i + 2} T7 api=NtOpenKey site=0x401000 rv=0x0\n"
+        for i in range(3)
+    )
+    assert len(_parse(log).calls) == 3
