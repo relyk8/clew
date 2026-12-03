@@ -1,12 +1,10 @@
 """Pure parser for the DynamoRIO `drtrace` client's logs.
 
 Channel 3's client emits four record types into per-thread text logs: module
-loads, API calls, API returns, and comparisons. The client lives in the
-AriadneX repo at `drclient/`, which is where it is developed, built and
-deployed from, and `drclient/README.md` there holds the frozen v1 format. This
-repo carried a copy of it until 2026-12-03; it had diverged by 552 lines and
-136 API names and was removed rather than resynced. This module does only the parse,
-stdlib only, so its test runs offline with no network and no monkeypatch.
+loads, API calls, API returns, and comparisons. The client's own repository
+holds the frozen v1 format; this repository has no copy of it. This module does
+only the parse, stdlib only, so its test runs offline with no network and no
+monkeypatch.
 
 The comparison record is identical to `cmplog`'s, so it is parsed by
 `cmplog_parse.parse_comparison_line` rather than reimplemented here.
@@ -52,15 +50,18 @@ _R_RE = re.compile(
     r"^R\s+seq=(\d+)\s+T(\d+)\s+api=(\w{1,64})\s+site=(0x[0-9a-fA-F]+)"
     r"\s+rv=(0x[0-9a-fA-F]+)(.*)$"
 )
+# A basic-block cover record (client v2). The client writes one the first time
+# control enters a block in a scoped module, so the stream carries distinct
+# blocks, not hits. v1 logs have none and parse unchanged.
+_B_RE = re.compile(r"^B\s+seq=(\d+)\s+T(\d+)\s+pc=(0x[0-9a-fA-F]+)\s*$")
 # Every log file opens with `# drtrace v1 pid=<n> tid=<n>`, or `... modules` for
 # the module table. The pid is the only thing that distinguishes one process's
 # records from another's after the merge, because `seq` restarts per process and
 # a thread id can be recycled by a later process in the same analysis.
 _HEADER_RE = re.compile(r"^#\s*drtrace\s+v\d+\s+pid=(\d+)")
 
-# Largest module extent accepted. Measured over 2,101 real module records from
-# CAPE tasks 119, 130 and 136: min 24 KiB, median 496 KiB, p99 2.5 MiB, max
-# 6.1 MiB. 512 MiB is about 80x the observed maximum, so it rejects nothing
+# Largest module extent accepted. Measured over 2,101 real module records: min
+# 24 KiB, median 496 KiB, p99 2.5 MiB, max 6.1 MiB. 512 MiB is about 80x the observed maximum, so it rejects nothing
 # real while refusing a record whose extent spans most of the address space --
 # which resolve_module_base would otherwise accept as the sample's own module
 # and use as the rebase delta for every pc in the trace. The tracer writes to a
@@ -139,8 +140,8 @@ class ApiCall:
     hits on every sample while looking like a sample that simply was not
     observed.
 
-    `tid` is not unique on its own. Windows recycles a thread id once the
-    thread exits, and this happens inside a single analysis: task 130 has six
+    `tid` is not unique on its own. Windows recycles a thread id once the thread
+    exits, and this happens inside a single analysis: one run can hold several
     tids each used by two processes, with overlapping `seq` ranges. Key on
     `(pid, tid)`.
     """
@@ -190,6 +191,28 @@ class CmpCapNotice:
 
 
 @dataclass(frozen=True)
+class BlockRecord:
+    """One basic block the sample executed, logged once on first entry.
+
+    The client emits a `B` record the first time control enters a block in a
+    scoped module, so the stream carries DISTINCT blocks rather than every hit:
+    the internal-coverage cue keys on identity, and a hit count would only
+    reintroduce the counting D32 forbids. `pc` is the block's runtime start
+    address, which the host rebases against the module extent into a stable
+    module-relative offset. Logged on first entry and flushed immediately, so a
+    block that executed survives CAPE's timeout-kill, the same reason the cap
+    notices are flushed early.
+    """
+
+    seq: int
+    tid: int
+    pc: int
+    # Which process logged this; stamped in one pass at parse end like the
+    # other records, because `seq` restarts per process.
+    pid: int | None = None
+
+
+@dataclass(frozen=True)
 class CappedNotice:
     """A (API, call site) pair that hit the client's per-site logging cap.
 
@@ -209,6 +232,8 @@ class Trace:
     modules: list[ModuleRecord] = field(default_factory=list)
     calls: list[ApiCall] = field(default_factory=list)
     comparisons: list[CmpRecord] = field(default_factory=list)
+    # Distinct basic blocks the sample executed (client v2). Empty for a v1 log.
+    blocks: list[BlockRecord] = field(default_factory=list)
     capped: list[CappedNotice] = field(default_factory=list)
     cmp_capped: list[CmpCapNotice] = field(default_factory=list)
     # Whether the record cap stopped the parse. Without it a budget-truncated
@@ -237,10 +262,9 @@ class Trace:
         merge across them.
 
         The instrumentation's own modules are never candidates. A truncated
-        module table can hold no `.exe` record at all, and the previous fallback
-        to `modules[0]` then returned `drtrace.dll` -- observed on CAPE task 136
-        pid 6256 -- so every pc was scoped and rebased against the client's own
-        extent. None is the correct answer there: it already means "nothing to
+        module table can hold no `.exe` record at all, and a positional fallback
+        to `modules[0]` then returns the tracer's own DLL, scoping and rebasing
+        every pc against the client's extent. None is the correct answer there: it already means "nothing to
         scope by", every caller handles it, and a wrong module silently
         mis-attributes the whole trace where None merely yields nothing.
         """
@@ -253,18 +277,17 @@ class Trace:
                 if m.name and m.name.lower() == wanted:
                     return m
             # A named sample that is absent from the table is not an invitation
-            # to guess. Falling through to a positional pick here returned a
-            # child process's executable: measured on CAPE task 130, a name miss
-            # resolved to net.exe at 0xdb0000 while the real sample sat at
-            # 0x400000, and resolve_module_base would then rebase every pc in
-            # the trace by that delta.
+            # to guess. Falling through to a positional pick returns a child
+            # process's executable instead: a name miss resolving to a service
+            # binary while the real sample sits elsewhere makes
+            # resolve_module_base rebase every pc in the trace by that delta.
             return None
         exes = [m for m in own if m.name and m.name.lower().endswith(".exe")]
         # Exactly one, or nothing. "DR reports the main executable first" holds
-        # within a process and does not survive the merge across processes:
-        # task 130 merges 111 module tables, each with its own seq==1 record and
-        # its own .exe, so a positional pick is whichever file the glob read
-        # first rather than the sample.
+        # within a process and does not survive the merge across processes: a
+        # multi-process analysis merges a hundred or more module tables, each
+        # with its own seq==1 record and its own .exe, so a positional pick is
+        # whichever file the glob read first rather than the sample.
         return exes[0] if len(exes) == 1 else None
 
 
@@ -304,9 +327,9 @@ def parse_drtrace_lines(lines: Iterable[str], max_records: int | None = None) ->
             continue
         # The comment dispatch runs BEFORE the cap check, so the cap notices
         # always survive. They are the records that tell a consumer the counts
-        # are lower bounds, and dropping them was strictly the wrong trade:
-        # they are few, they are never charged to the budget, and losing them
-        # turns a known truncation into an unknown one.
+        # are lower bounds, and dropping them is the wrong trade: they are few,
+        # they are never charged to the budget, and losing them turns a known
+        # truncation into an unknown one.
         if stripped.startswith("#"):
             m = _HEADER_RE.match(stripped)
             if m:
@@ -345,7 +368,7 @@ def parse_drtrace_lines(lines: Iterable[str], max_records: int | None = None) ->
         # already reached. Notices BEYOND the break are still unread, because
         # the loop stops rather than scanning on -- `# cmphits` is written at
         # thread exit and so is always past a cap that fired. Reading the rest
-        # of a 573 MB log to collect a handful of comments would trade the
+        # of a multi-hundred-MB log to collect a handful of comments would trade the
         # bound this cap exists to provide; `truncated` is what tells a
         # consumer the notices are incomplete too.
         if not unlimited and total >= cap:
@@ -493,6 +516,17 @@ def parse_drtrace_lines(lines: Iterable[str], max_records: int | None = None) ->
                 total += 1
             continue
 
+        if head == "B":
+            m = _B_RE.match(stripped)
+            if m:
+                trace.blocks.append(
+                    BlockRecord(seq=int(m.group(1)), tid=int(m.group(2)), pc=int(m.group(3), 16))
+                )
+                total += 1
+            else:
+                trace.dropped += 1
+            continue
+
         record = parse_comparison_line(stripped)
         if record is not None:
             trace.comparisons.append(record)
@@ -525,6 +559,7 @@ def parse_drtrace_lines(lines: Iterable[str], max_records: int | None = None) ->
         trace.modules[:] = [replace(m, pid=pid) for m in trace.modules]
         trace.calls[:] = [replace(c, pid=pid) for c in trace.calls]
         trace.comparisons[:] = [replace(r, pid=pid) for r in trace.comparisons]
+        trace.blocks[:] = [replace(b, pid=pid) for b in trace.blocks]
 
     if forwarder_hops:
         logger.debug(
@@ -575,6 +610,7 @@ def parse_drtrace_files(paths: Iterable[Path], max_records: int | None = None) -
         merged.modules.extend(part.modules)
         merged.calls.extend(part.calls)
         merged.comparisons.extend(part.comparisons)
+        merged.blocks.extend(part.blocks)
         merged.capped.extend(part.capped)
         merged.cmp_capped.extend(part.cmp_capped)
         merged.records_consumed += part.records_consumed

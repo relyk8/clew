@@ -579,3 +579,58 @@ def test_a_line_that_fails_its_regex_is_counted_not_silently_dropped():
     trace = _parse(log)
     assert len(trace.calls) == 1
     assert trace.dropped == 3
+
+
+# --- Basic-block cover records (client v2) ---------------------------------
+#
+# The client writes one `B` record the first time control enters a block in a
+# scoped module, so the stream carries distinct blocks rather than hits. A v1
+# log has none, and these pin the additive parse.
+
+BLOCK_LOG = f"""\
+# drtrace v2 pid=5148 tid=2224
+M seq=1 base=0x00400000 end=0x0049a000 name={_hex("autoit3.exe")}
+B seq=2 T2224 pc=0x00401000
+B seq=3 T2224 pc=0x00401120
+T2224 pc=0x0041a2f5 cmp seq=4 jcc=jz src0=reg:eax=0x0 src1=imm=0x0
+"""
+
+
+def test_block_records_parse_with_seq_tid_and_pc():
+    trace = _parse(BLOCK_LOG)
+    assert [(b.seq, b.tid, b.pc) for b in trace.blocks] == [
+        (2, 2224, 0x00401000),
+        (3, 2224, 0x00401120),
+    ]
+    # They do not leak into the other record streams.
+    assert trace.comparisons and not trace.calls
+
+
+def test_block_records_are_stamped_with_the_logging_pid():
+    (first,) = _parse(BLOCK_LOG).blocks[:1]
+    assert first.pid == 5148
+
+
+def test_a_malformed_block_record_is_counted_not_silently_dropped():
+    log = (
+        "# drtrace v2 pid=1 tid=1\n"
+        "B seq=1 T1 pc=0x00401000\n"
+        "B seq=2 T1 pc=notahex\n"
+        "B this is not a block record\n"
+    )
+    trace = _parse(log)
+    assert [b.pc for b in trace.blocks] == [0x00401000]
+    assert trace.dropped == 2
+
+
+def test_a_v1_log_carries_no_blocks():
+    assert _parse(SAMPLE_LOG).blocks == []
+
+
+def test_blocks_merge_across_files(tmp_path):
+    a = tmp_path / "drtrace.5148.1.log"
+    b = tmp_path / "drtrace.5148.2.log"
+    a.write_text("# drtrace v2 pid=5148 tid=1\nB seq=1 T1 pc=0x00401000\n", encoding="utf-8")
+    b.write_text("# drtrace v2 pid=5148 tid=2\nB seq=2 T2 pc=0x00402000\n", encoding="utf-8")
+    trace = parse_drtrace_files([a, b])
+    assert sorted(blk.pc for blk in trace.blocks) == [0x00401000, 0x00402000]
