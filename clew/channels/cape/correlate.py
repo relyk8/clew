@@ -147,7 +147,9 @@ def _clamp(value: float) -> float:
     return max(0.0, min(1.0, value))
 
 
-def _comparison_entry(record: CmpRecord, confidence: float, binding: str) -> dict:
+def _comparison_entry(
+    record: CmpRecord, confidence: float, binding: str, hit_count: int = 1
+) -> dict:
     """One entry for a candidate's comparison_candidates array.
 
     `binding` records how the comparison was tied to the candidate, because the
@@ -161,6 +163,14 @@ def _comparison_entry(record: CmpRecord, confidence: float, binding: str) -> dic
         "confidence": _clamp(confidence),
         "source_channels": list(_SOURCE_CHANNELS),
         "binding": binding,
+        # Carried, not discarded. It was computed by the dedup and then dropped,
+        # so the one recorded signal separating a 55,808-iteration loop from a
+        # single flag check never reached the ranking or the record, and a
+        # consumer could not re-derive it. It is also the tie-break: confidence
+        # is a function of (distance, band, readability) only, so two entries at
+        # the same pc with different operands score identically and a stable sort
+        # then resolved them by whichever the log happened to list first.
+        "hit_count": hit_count,
     }
 
 
@@ -320,7 +330,7 @@ def correlate_record(
                 seen[key] = [rpc, r, wide, 1]
 
         comparisons = []
-        for rpc, r, wide, _hit_count in seen.values():
+        for rpc, r, wide, hit_count in seen.values():
             dist = rpc - csva
             # Two disjoint proximity bands so a narrow hit ALWAYS ranks above any
             # wide hit, and within each band a closer hit ranks higher (monotonic
@@ -342,9 +352,21 @@ def correlate_record(
             else:
                 proximity = 0.5 + 0.5 * (1 - dist / NARROW) * readability
             confidence = BASE_CONFIDENCE * proximity
-            comparisons.append(_comparison_entry(r, confidence, "proximity"))
+            comparisons.append(_comparison_entry(r, confidence, "proximity", hit_count))
 
-        comparisons.sort(key=lambda c: c["confidence"], reverse=True)
+        # Deterministic, and on something that means what the order implies: a
+        # comparison seen more often at the same confidence is the better
+        # witness. The operand strings are the final key so the result never
+        # depends on input order.
+        comparisons.sort(
+            key=lambda c: (
+                c["confidence"],
+                c["hit_count"],
+                c["cmp_operand_a"] or "",
+                c["cmp_operand_b"] or "",
+            ),
+            reverse=True,
+        )
         candidate["comparison_candidates"] = comparisons
 
         # Fill legacy single fields from the top entry for back-compat. Empty
@@ -845,10 +867,17 @@ def merge_temporal_comparisons(
             continue
 
         comparisons = candidate.setdefault("comparison_candidates", [])
-        existing = {
-            (c["comparison_operator"], c["cmp_operand_a"], c["cmp_operand_b"]): c
-            for c in comparisons
-        }
+        # Every entry per key, not one. The key omits the pc, so two different
+        # comparison instructions sharing an operator and operand values land on
+        # it, and a dict kept only the last -- so the upgrade reached one of them
+        # while the other stayed "proximity" though it was indistinguishable in
+        # every emitted field. A consumer counting corroborating observations
+        # then double-counted one observation at two confidences.
+        existing: dict[tuple, list[dict]] = {}
+        for c in comparisons:
+            existing.setdefault(
+                (c["comparison_operator"], c["cmp_operand_a"], c["cmp_operand_b"]), []
+            ).append(c)
         for r in following:
             # Decay with distance from the return: the first comparison after it
             # is the likeliest consumer of the value. Keyed on sequence distance
@@ -863,19 +892,35 @@ def merge_temporal_comparisons(
             )
             entry = _comparison_entry(r, confidence, "temporal")
             key = (entry["comparison_operator"], entry["cmp_operand_a"], entry["cmp_operand_b"])
-            prior = existing.get(key)
-            if prior is None:
+            priors = existing.get(key)
+            if not priors:
                 comparisons.append(entry)
-                existing[key] = entry
+                existing[key] = [entry]
                 bound += 1
-            elif entry["confidence"] > prior["confidence"] or prior.get("binding") != "temporal":
+            else:
                 # Same comparison the proximity pass already guessed at, now with
-                # ordering evidence behind it. Upgrade rather than duplicate.
-                prior["confidence"] = max(prior["confidence"], entry["confidence"])
-                prior["binding"] = "temporal"
-                upgraded += 1
+                # ordering evidence behind it. Upgrade rather than duplicate, and
+                # upgrade every entry on the key so two that are identical in
+                # every emitted field cannot disagree about their binding.
+                for prior in priors:
+                    if (
+                        entry["confidence"] > prior["confidence"]
+                        or prior.get("binding") != "temporal"
+                    ):
+                        prior["confidence"] = max(prior["confidence"], entry["confidence"])
+                        prior["binding"] = "temporal"
+                        upgraded += 1
 
-        comparisons.sort(key=lambda c: c["confidence"], reverse=True)
+        # Same deterministic key as the proximity pass.
+        comparisons.sort(
+            key=lambda c: (
+                c["confidence"],
+                c.get("hit_count", 1),
+                c["cmp_operand_a"] or "",
+                c["cmp_operand_b"] or "",
+            ),
+            reverse=True,
+        )
         top = comparisons[0]
         candidate["comparison_operator"] = top["comparison_operator"]
         candidate.setdefault("evidence", {})["cmp_operand_a"] = top["cmp_operand_a"]

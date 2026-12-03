@@ -1105,3 +1105,47 @@ def test_a_temporal_binding_always_outranks_every_proximity_guess():
         f"a temporal binding can score {worst:.4f}, at or below the proximity "
         f"ceiling of {BASE_CONFIDENCE}"
     )
+
+
+def test_the_ranking_does_not_depend_on_log_order():
+    """Confidence is a function of (distance, band, readability) only, so two
+    records at the same pc with different operands score identically.
+
+    `list.sort` is stable, so the winner was whichever the log listed first --
+    and the winner supplies the candidate's comparison_operator, its operand
+    evidence, and the `top` the retarget is derived from. A looped pc firing
+    with varying values is the normal case the dedup exists for.
+    """
+    from clew.channels.cape.correlate import correlate_record
+
+    csva = 0x401000
+    pair = [
+        _cmp_at(seq=1, pc=csva + 16, opcode="cmp", jcc="jl", a=0x5, b=0x6),
+        _cmp_at(seq=2, pc=csva + 16, opcode="cmp", jcc="jg", a=0x7, b=0x8),
+    ]
+
+    def operator_for(records):
+        record = _retval_record(csva=f"0x{csva:08x}")
+        correlate_record(record, records, module_base=0x400000, image_base=0x400000)
+        return record["candidates"][0]["comparison_operator"]
+
+    forward, reversed_ = operator_for(pair), operator_for(list(reversed(pair)))
+    assert forward == reversed_, (
+        f"ranking flipped with input order: {forward} vs {reversed_}"
+    )
+
+
+def test_hit_count_reaches_the_record():
+    """The dedup computed it and threw it away, so a comparison that ran once
+    and one that ran thousands of times were indistinguishable -- the
+    difference between a flag check and a timing loop."""
+    from clew.channels.cape.correlate import correlate_record
+
+    csva = 0x401000
+    record = _retval_record(csva=f"0x{csva:08x}")
+    # Three identical observations at one pc collapse to one entry.
+    same = [_cmp_at(seq=i, pc=csva + 8, a=0x1, b=0x2) for i in range(1, 4)]
+    correlate_record(record, same, module_base=0x400000, image_base=0x400000)
+
+    (entry,) = record["candidates"][0]["comparison_candidates"]
+    assert entry["hit_count"] == 3
