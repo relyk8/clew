@@ -55,6 +55,16 @@ _R_RE = re.compile(
 # a thread id can be recycled by a later process in the same analysis.
 _HEADER_RE = re.compile(r"^#\s*drtrace\s+v\d+\s+pid=(\d+)")
 
+# Largest module extent accepted. Measured over 2,101 real module records from
+# CAPE tasks 119, 130 and 136: min 24 KiB, median 496 KiB, p99 2.5 MiB, max
+# 6.1 MiB. 512 MiB is about 80x the observed maximum, so it rejects nothing
+# real while refusing a record whose extent spans most of the address space --
+# which resolve_module_base would otherwise accept as the sample's own module
+# and use as the rebase delta for every pc in the trace. The tracer writes to a
+# fixed path in the guest and the sample shares the process, so a planted or
+# stale file in that directory reaches the parser like any other.
+MAX_MODULE_EXTENT = 512 * 1024 * 1024
+
 _CAPPED_RE = re.compile(r"^#\s*capped\s+api=(\w{1,64})\s+site=(0x[0-9a-fA-F]+)\s+after\s+(\d+)")
 # The comparison bound's two markers. `vcapped` is written when a site first
 # saturates and is flushed immediately, so it survives a timeout-kill;
@@ -204,6 +214,10 @@ class Trace:
     # hostile sample chooses its thread count and record volume, so it chooses
     # whether this fires.
     truncated: bool = False
+    # Lines that looked like a record and failed to parse, or parsed into
+    # something impossible. Counted rather than silently dropped, so a format
+    # drift reads as a format drift instead of as a quiet sample.
+    dropped: int = 0
     # Lines the cap was actually charged for. `total` counts both the C and the
     # R of a call while a matched pair yields one ApiCall, and a
     # forwarder-collapsed C yields none, so re-deriving the spend from the
@@ -345,19 +359,37 @@ def parse_drtrace_lines(lines: Iterable[str], max_records: int | None = None) ->
         if head == "M":
             m = _M_RE.match(stripped)
             if m:
-                trace.modules.append(
-                    ModuleRecord(
-                        seq=int(m.group(1)),
-                        base=int(m.group(2), 16),
-                        end=int(m.group(3), 16),
-                        name=decode_hex_string("A", m.group(4)),
+                base, end = int(m.group(2), 16), int(m.group(3), 16)
+                # An inverted extent makes contains() reject every site, and an
+                # implausible one makes it accept every site. Neither is a
+                # module, and both would be taken as the sample's own.
+                if base < end <= base + MAX_MODULE_EXTENT:
+                    trace.modules.append(
+                        ModuleRecord(
+                            seq=int(m.group(1)),
+                            base=base,
+                            end=end,
+                            name=decode_hex_string("A", m.group(4)),
+                        )
                     )
-                )
-                total += 1
+                    total += 1
+                else:
+                    trace.dropped += 1
+                    logger.warning(
+                        "drtrace: rejecting module record with an implausible extent "
+                        "0x%x-0x%x (%d bytes); not a module the sample could be in",
+                        base,
+                        end,
+                        end - base,
+                    )
+            else:
+                trace.dropped += 1
             continue
 
         if head == "C":
             m = _C_RE.match(stripped)
+            if not m:
+                trace.dropped += 1
             if m:
                 tail = m.group(5)
                 at_call, _ = _parse_strings(tail)
@@ -429,6 +461,8 @@ def parse_drtrace_lines(lines: Iterable[str], max_records: int | None = None) ->
 
         if head == "R":
             m = _R_RE.match(stripped)
+            if not m:
+                trace.dropped += 1
             if m:
                 tid, api, site = int(m.group(2)), m.group(3), int(m.group(4), 16)
                 _, at_return = _parse_strings(m.group(6))
@@ -541,6 +575,7 @@ def parse_drtrace_files(paths: Iterable[Path], max_records: int | None = None) -
         merged.capped.extend(part.capped)
         merged.cmp_capped.extend(part.cmp_capped)
         merged.records_consumed += part.records_consumed
+        merged.dropped += part.dropped
         merged.truncated = merged.truncated or part.truncated
 
     merged.modules.sort(key=lambda m: m.seq)

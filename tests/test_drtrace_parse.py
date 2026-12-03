@@ -527,3 +527,55 @@ def test_a_loop_at_one_site_still_counts_every_iteration():
         for i in range(3)
     )
     assert len(_parse(log).calls) == 3
+
+
+def test_a_module_record_with_an_implausible_extent_is_rejected():
+    """An extent spanning most of the address space is not a module.
+
+    The tracer writes to a fixed path in the guest and the sample shares the
+    process, so a planted or stale file in that directory reaches the parser
+    like any other. A record claiming base=0x10000000 end=0xffffffff sorts
+    first on a low pid, carries seq=1, and was accepted -- so main_module
+    resolved to it and resolve_module_base handed its base to every pc in the
+    trace as the rebase delta.
+
+    Real extents measured over 2,101 records from tasks 119, 130 and 136 run
+    from 24 KiB to 6.1 MiB, so the 512 MiB bound refuses nothing real.
+    """
+    log = (
+        "# drtrace v1 pid=0 modules\n"
+        f"M seq=1 base=0x10000000 end=0xffffffff name={_hex('evil.exe')}\n"
+        f"M seq=2 base=0x00400000 end=0x00410000 name={_hex('sample.exe')}\n"
+    )
+    trace = _parse(log)
+    assert [m.name for m in trace.modules] == ["sample.exe"]
+    assert trace.dropped == 1
+    assert trace.main_module().name == "sample.exe"
+
+
+def test_an_inverted_module_extent_is_rejected():
+    """base > end makes contains() reject every site, so it is not a module
+    either -- and it would still have been taken as the sample's own."""
+    log = (
+        "# drtrace v1 pid=1 modules\n"
+        f"M seq=1 base=0x00410000 end=0x00400000 name={_hex('backwards.exe')}\n"
+    )
+    trace = _parse(log)
+    assert trace.modules == []
+    assert trace.dropped == 1
+    assert trace.main_module() is None
+
+
+def test_a_line_that_fails_its_regex_is_counted_not_silently_dropped():
+    """The number of records that failed to parse was unrecoverable from the
+    result, so a format drift read as a quiet sample."""
+    log = (
+        "# drtrace v1 pid=1 tid=1\n"
+        "C seq=1 T1 api=GetTickCount site=0x00401000 a0=0x0\n"
+        "C this is not a call record at all\n"
+        "R nor is this a return\n"
+        "M seq=2 garbage\n"
+    )
+    trace = _parse(log)
+    assert len(trace.calls) == 1
+    assert trace.dropped == 3
