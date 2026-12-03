@@ -547,15 +547,39 @@ def merge_observed_calls(
                 continue
             seen.add(key)
 
+            candidate = None
             if matched is not None:
                 candidate = by_key.get((matched, param_index))
-                if candidate is not None:
-                    if _promote_or_append(candidate, value):
-                        enriched += 1
-                    channels = candidate.setdefault("evidence", {}).setdefault("channels", [])
-                    if _SOURCE_CHANNELS[0] not in channels:
-                        channels.append(_SOURCE_CHANNELS[0])
-                    continue
+                # The API must agree, not just the address. match_call_site
+                # accepts any enumerated site 2 to 7 bytes below the return
+                # address and returns the nearest, which is right when the real
+                # site was enumerated and wrong when it was not: a direct
+                # `E8 rel32` at X followed by an indirect `call eax` at X+5
+                # returns to X+7, exactly MAX_CALL_INSTR_LEN from X, so the
+                # indirect call's observation landed on the direct call's
+                # candidate. That is the dynamic-resolution idiom, and the
+                # indirect target is precisely what static enumeration misses.
+                # Without this check a GetUserNameW return of 1 was recorded as
+                # IsDebuggerPresent's observed return at confidence 0.95, which
+                # fabricates the exact evidence this tool exists to find, and
+                # stamped `drio` into evidence.channels to vouch for it.
+                #
+                # Equality is safe here: both sides spell the API the same way,
+                # since the client's table is generated from clew.tiers and the
+                # static side reads the IAT symbol. A/W variants stay distinct
+                # at runtime (CreateFileA and CreateFileW both appear), and a
+                # forwarder hop collapses to the one wrapped name.
+                if candidate is not None and candidate.get("api_name") != call.api:
+                    candidate = None
+                    matched = None
+            if candidate is not None:
+                if _promote_or_append(candidate, value):
+                    enriched += 1
+                channels = candidate.setdefault("evidence", {}).setdefault("channels", [])
+                if _SOURCE_CHANNELS[0] not in channels:
+                    channels.append(_SOURCE_CHANNELS[0])
+                continue
+            if matched is not None:
                 # Known call site, but the static pass produced nothing for this
                 # parameter -- still a new candidate, and the function is known
                 # exactly, from a sibling candidate at the same site.

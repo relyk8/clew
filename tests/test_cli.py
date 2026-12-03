@@ -1086,12 +1086,29 @@ def test_correlate_drtrace_dir_produces_runtime_candidates(tmp_path, capsys):
     )
     assert rc == 0
     record = json.loads(out.read_text())
-    matched = next(c for c in record["candidates"] if c["call_site_va"] == "0x00401000")
-    # The observed argument reached the static candidate at that call site.
-    assert "SbieDll.dll" in [v["value"] for v in matched["candidate_values"]]
-    # And the return value became a candidate of Channel 3's own making.
+
+    # This test used to assert the opposite, and the opposite was a defect.
+    # The fixture's candidate at 0x00401000 is IsDebuggerPresent; the log
+    # records GetModuleHandleW returning to 0x00401005, five bytes above it,
+    # which match_call_site accepts because it is within one call instruction.
+    # Nothing compared the API, so GetModuleHandleW's argument -- "SbieDll.dll",
+    # a Sandboxie detection string -- was recorded as IsDebuggerPresent's
+    # observed value at confidence 0.95 with `drio` stamped into
+    # evidence.channels to vouch for it. That fabricates the exact evidence
+    # this tool exists to find.
+    anti_debug = next(c for c in record["candidates"] if c["call_site_va"] == "0x00401000")
+    assert anti_debug["api_name"] == "IsDebuggerPresent"
+    assert "SbieDll.dll" not in [v["value"] for v in anti_debug["candidate_values"]], (
+        "another API's observed argument was attributed to IsDebuggerPresent"
+    )
+
+    # The observation is not lost: it becomes a runtime candidate of its own,
+    # under the API that actually produced it.
     produced = [c for c in record["candidates"] if c["api_resolution"] == "runtime"]
     assert produced and all(c["evidence"]["channels"] == ["drio"] for c in produced)
+    owner = [c for c in produced if "SbieDll.dll" in [v["value"] for v in c["candidate_values"]]]
+    assert owner, "the observed argument should survive as its own candidate"
+    assert all(c["api_name"] == "GetModuleHandleW" for c in owner)
 
 
 def test_correlate_cmplog_dir_alias_still_accepted(tmp_path):
