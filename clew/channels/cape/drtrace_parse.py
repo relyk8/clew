@@ -131,6 +131,16 @@ class ApiCall:
         return self.return_seq is not None
 
 
+# The tracer's own modules, which are never the sample. DynamoRIO loads itself
+# and the client into the target, so both appear in the module table beside the
+# sample's real modules.
+_INSTRUMENTATION_MODULES = frozenset({"drtrace.dll", "cmplog.dll", "dynamorio.dll"})
+
+
+def _is_instrumentation(name: str | None) -> bool:
+    return name is not None and name.lower() in _INSTRUMENTATION_MODULES
+
+
 @dataclass(frozen=True)
 class CmpCapNotice:
     """A comparison site whose records were bounded by the client.
@@ -174,21 +184,27 @@ class Trace:
         """The sample's own module, whose base is what PCs rebase against.
 
         Prefers an exact name match on the submitted sample, then the sole `.exe`
-        module, then the first module logged (DR reports the main executable
-        first). Returns None when no modules were logged at all, which is what a
-        legacy cmplog log looks like.
+        module, then the first `.exe` logged (DR reports the main executable
+        first). Returns None when no candidate remains.
+
+        The instrumentation's own modules are never candidates. A truncated
+        module table can hold no `.exe` record at all, and the previous fallback
+        to `modules[0]` then returned `drtrace.dll` -- observed on CAPE task 136
+        pid 6256 -- so every pc was scoped and rebased against the client's own
+        extent. None is the correct answer there: it already means "nothing to
+        scope by", every caller handles it, and a wrong module silently
+        mis-attributes the whole trace where None merely yields nothing.
         """
         if not self.modules:
             return None
+        own = [m for m in self.modules if not _is_instrumentation(m.name)]
         if sample_name:
             wanted = sample_name.lower()
-            for m in self.modules:
+            for m in own:
                 if m.name and m.name.lower() == wanted:
                     return m
-        exes = [m for m in self.modules if m.name and m.name.lower().endswith(".exe")]
-        if len(exes) == 1:
-            return exes[0]
-        return exes[0] if exes else self.modules[0]
+        exes = [m for m in own if m.name and m.name.lower().endswith(".exe")]
+        return exes[0] if exes else None
 
 
 def _parse_strings(tail: str) -> tuple[dict[int, str], dict[int, str]]:
