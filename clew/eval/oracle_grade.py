@@ -60,7 +60,19 @@ class CandidateGrade:
 
     @property
     def passed(self) -> bool:
-        return self.matched and not any(f.ok is False for f in self.fields)
+        """Matched, nothing disagreed, and something was actually verified.
+
+        The last clause matters because an info verdict is not agreement. With
+        only "not in the oracle record" verdicts, nothing disagreed for the
+        reason that nothing was checked, and a vacuous oracle record would
+        score a pass -- the same way `None == None` used to pass a field. A
+        populated record is unaffected, since its fields produce True or False.
+        """
+        if not self.matched:
+            return False
+        if any(f.ok is False for f in self.fields):
+            return False
+        return any(f.ok is True for f in self.fields)
 
 
 # --- helpers -----------------------------------------------------------------
@@ -73,6 +85,37 @@ def _va_int(s):
         return int(s, 16)
     except (ValueError, TypeError):
         return None
+
+
+def _field_ok(expected, actual, *, as_va: bool = False) -> bool | None:
+    """Verdict for one field, where absence is not agreement.
+
+    Four cases, because `None == None` being True inflated the grade: a
+    candidate pair carrying no `call_site_va`, `function_va` or
+    `api_resolution` on either side scored all three as PASS and the candidate
+    as passed. `_va_int` returns None for unparseable input as well as absent,
+    so `"garbage"` against `"garbage"` passed too.
+
+    - both present: compare them.
+    - expected present, actual absent: the bridge did not produce what the
+      oracle requires, which is a FAIL.
+    - expected absent, actual present: the oracle did not specify this field,
+      so extra data is not a failure. Reported as info.
+    - neither present: nothing to check. Info.
+
+    None is the file's existing "info" verdict, which `marker` renders and
+    `CandidateGrade.passed` already ignores -- the same mechanism return-value
+    fields use. `evidence.dataflow_path` below already required presence, which
+    is why this reads as an oversight rather than a decision.
+    """
+    if expected is None:
+        return None
+    if actual is None:
+        return False
+    if as_va:
+        e, a = _va_int(expected), _va_int(actual)
+        return False if (e is None or a is None) else e == a
+    return expected == actual
 
 
 def _val_key(v):
@@ -111,11 +154,9 @@ def grade_candidate(expected: dict, actual: Optional[dict]) -> CandidateGrade:
     # structural (exact, bridge-owned)
     for f in STRUCTURAL_FIELDS:
         e, a = expected.get(f), actual.get(f)
-        if f in ("call_site_va", "function_va"):
-            ok = _va_int(e) == _va_int(a)
-        else:
-            ok = e == a
-        fields.append(FieldVerdict(f, ok, e, a))
+        ok = _field_ok(e, a, as_va=f in ("call_site_va", "function_va"))
+        note = "" if ok is not None else ("not in the oracle record" if e is None else "")
+        fields.append(FieldVerdict(f, ok, e, a, note))
 
     # parameter_index (bridge-owned)
     fields.append(
@@ -184,7 +225,7 @@ def grade_candidate(expected: dict, actual: Optional[dict]) -> CandidateGrade:
         fields.append(
             FieldVerdict(
                 "evidence.string_source",
-                ev_e.get("string_source") == ev_a.get("string_source"),
+                _field_ok(ev_e.get("string_source"), ev_a.get("string_source")),
                 ev_e.get("string_source"),
                 ev_a.get("string_source"),
             )

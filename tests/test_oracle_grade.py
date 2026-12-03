@@ -282,3 +282,65 @@ def test_bridge_matches_oracle(oracle_path, bridge_candidates):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v", "-s"]))
+
+
+def test_a_field_absent_on_both_sides_is_info_not_a_pass():
+    """`None == None` was True, so absence graded as agreement.
+
+    A candidate pair carrying no call_site_va, function_va or api_resolution
+    on either side scored all three as PASS. `_va_int` also returns None for
+    unparseable input, so "garbage" against "garbage" passed as well. Both
+    inflate the reported accuracy, which is what this module exists to
+    produce.
+    """
+    from clew.eval.oracle_grade import grade_candidate
+
+    g = grade_candidate(
+        {"api_name": "IsDebuggerPresent", "parameter_index": -1},
+        {"api_name": "IsDebuggerPresent", "parameter_index": -1},
+    )
+    by_field = {f.field: f for f in g.fields}
+    for name in ("call_site_va", "function_va", "api_resolution"):
+        assert by_field[name].ok is None, f"{name} graded {by_field[name].ok}, not info"
+
+
+def test_two_unparseable_addresses_do_not_agree():
+    from clew.eval.oracle_grade import _field_ok
+
+    assert _field_ok("garbage", "garbage", as_va=True) is False
+    assert _field_ok("0x401000", "0x401000", as_va=True) is True
+    assert _field_ok("0x401000", "0x401002", as_va=True) is False
+
+
+def test_the_bridge_omitting_a_field_the_oracle_requires_is_a_failure():
+    """Absent on the actual side only is a real miss, not an info verdict."""
+    from clew.eval.oracle_grade import _field_ok
+
+    assert _field_ok("0x401000", None, as_va=True) is False
+    # The converse is not a failure: the oracle simply did not specify it.
+    assert _field_ok(None, "0x401000", as_va=True) is None
+
+
+def test_a_candidate_verifying_nothing_does_not_pass():
+    """An info verdict is not agreement, so a vacuous oracle record must not
+    score a pass just because nothing disagreed."""
+    from clew.eval.oracle_grade import CandidateGrade, FieldVerdict
+
+    nothing_checked = CandidateGrade(
+        call_site_va="0x401000",
+        matched=True,
+        is_return_value=True,
+        fields=[FieldVerdict("call_site_va", None, None, None, "not in the oracle record")],
+    )
+    assert nothing_checked.passed is False
+
+    something_checked = CandidateGrade(
+        call_site_va="0x401000",
+        matched=True,
+        is_return_value=True,
+        fields=[
+            FieldVerdict("api_name", True, "X", "X"),
+            FieldVerdict("call_site_va", None, None, None, "not in the oracle record"),
+        ],
+    )
+    assert something_checked.passed is True
