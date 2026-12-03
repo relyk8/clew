@@ -203,8 +203,20 @@ class Trace:
             for m in own:
                 if m.name and m.name.lower() == wanted:
                     return m
+            # A named sample that is absent from the table is not an invitation
+            # to guess. Falling through to a positional pick here returned a
+            # child process's executable: measured on CAPE task 130, a name miss
+            # resolved to net.exe at 0xdb0000 while the real sample sat at
+            # 0x400000, and resolve_module_base would then rebase every pc in
+            # the trace by that delta.
+            return None
         exes = [m for m in own if m.name and m.name.lower().endswith(".exe")]
-        return exes[0] if exes else None
+        # Exactly one, or nothing. "DR reports the main executable first" holds
+        # within a process and does not survive the merge across processes:
+        # task 130 merges 111 module tables, each with its own seq==1 record and
+        # its own .exe, so a positional pick is whichever file the glob read
+        # first rather than the sample.
+        return exes[0] if len(exes) == 1 else None
 
 
 def _parse_strings(tail: str) -> tuple[dict[int, str], dict[int, str]]:

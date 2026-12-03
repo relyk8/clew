@@ -201,12 +201,41 @@ def test_a_string_containing_a_forged_record_cannot_inject_one():
     assert call.arg_strings[0].strip() == "T9 pc=0xdeadbeef cmp src0=imm=0x1 src1=imm=0x1"
 
 
-def test_main_module_prefers_the_named_sample_then_the_exe():
+def test_main_module_prefers_the_named_sample_then_the_sole_exe():
     trace = _parse(SAMPLE_LOG)
     assert trace.main_module("autoit3.exe").base == 0x00400000
-    # No name given: the sole .exe wins over the first-logged module.
+    # No name given: the SOLE .exe wins over the first-logged module.
     assert trace.main_module().name == "autoit3.exe"
-    assert trace.main_module("nosuch.exe").name == "autoit3.exe"
+
+
+def test_main_module_refuses_to_guess_when_the_named_sample_is_absent():
+    """A name miss must not resolve to some other process's executable.
+
+    This previously fell through to a positional pick. Measured on CAPE task
+    130, which merges 111 module tables each carrying its own seq==1 record and
+    its own .exe, that returned net.exe at 0xdb0000 while the real sample sat at
+    0x400000 -- and resolve_module_base would rebase every pc in the trace by
+    that delta. None is the honest answer; every caller handles it.
+    """
+    trace = _parse(SAMPLE_LOG)
+    assert trace.main_module("nosuch.exe") is None
+
+
+def test_main_module_is_none_when_several_exes_make_the_choice_arbitrary():
+    """"DR reports the main executable first" holds per process, not per task.
+
+    parse_drtrace_files merges every process's module table and sorts by seq,
+    and seq restarts at 1 in each process, so a positional pick among several
+    .exe records is whichever file the glob happened to read first.
+    """
+    log = """\
+# drtrace v1 pid=1 modules
+M seq=1 base=0x00400000 end=0x00410000 name=""" + _hex("sample.exe") + """
+M seq=1 base=0x00db0000 end=0x00dca000 name=""" + _hex("net.exe") + """
+"""
+    trace = _parse(log)
+    assert len({m.name for m in trace.modules}) == 2
+    assert trace.main_module() is None
 
 
 def test_main_module_is_none_for_a_legacy_log_with_no_module_records():
