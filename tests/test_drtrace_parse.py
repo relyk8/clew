@@ -373,3 +373,54 @@ M seq=2 base=0x00400000 end=0x00410000 name=""" + _hex("sample.exe") + """
     trace = _parse(log)
     assert trace.main_module().name == "sample.exe"
     assert trace.main_module("sample.exe").base == 0x00400000
+
+
+def test_a_record_cut_mid_value_is_dropped_not_parsed_with_a_short_number(tmp_path):
+    """A log with no trailing newline ends mid-record, at an arbitrary byte.
+
+    Every body regex ends in an open tail and a hex value is a long run of
+    acceptable characters, so a truncated record parses with a SHORTENED value
+    rather than being rejected. A sample controls how long it runs before
+    CAPE's timeout-kill and so where its log stops, and the operand values are
+    the quantity Channel 3 exists to measure.
+
+    Goes through parse_drtrace_files rather than the line helper, because the
+    guard lives in _bounded_lines and only the file path uses it -- which is
+    also the only path where truncation happens. Observed on
+    analyses/123/files/drtrace.8548.4732.log, which ends mid-record.
+    """
+    from clew.channels.cape.drtrace_parse import parse_drtrace_files
+
+    full = (
+        "# drtrace v1 pid=1 tid=1\n"
+        "C seq=1 T1 api=GetTickCount site=0x00401000 a0=0x0\n"
+        "R seq=2 T1 api=GetTickCount site=0x00401000 rv=0x24f37de\n"
+    )
+    ok = tmp_path / "drtrace.1.1.log"
+    ok.write_text(full)
+    assert parse_drtrace_files([ok]).calls[0].retval == 0x24F37DE
+
+    # Same log with the last record cut two bytes short and no trailing newline.
+    cut = tmp_path / "drtrace.2.1.log"
+    cut.write_text(full.rstrip("\n")[:-2])
+    retvals = [c.retval for c in parse_drtrace_files([cut]).calls]
+    assert 0x24F37 not in retvals, "a shortened return value was accepted as real"
+    assert retvals == [None], f"the unfinished record should be dropped, got {retvals}"
+
+
+def test_a_truncated_comparison_operand_is_not_accepted_as_a_shorter_value(tmp_path):
+    """Same mechanism on the operand values rather than the return value."""
+    from clew.channels.cape.drtrace_parse import parse_drtrace_files
+
+    full = (
+        "# drtrace v1 pid=1 tid=1\n"
+        "T1 pc=0x00401100 cmp seq=1 src0=reg:eax=0x22394 src1=imm=0x1 jcc=jz\n"
+    )
+    ok = tmp_path / "drtrace.1.1.log"
+    ok.write_text(full)
+    (rec,) = parse_drtrace_files([ok]).comparisons
+    assert rec.operands[0].value == 0x22394
+
+    cut = tmp_path / "drtrace.2.1.log"
+    cut.write_text(full.rstrip("\n")[:-8])  # cuts into the operand run
+    assert parse_drtrace_files([cut]).comparisons == []

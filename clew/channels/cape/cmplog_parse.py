@@ -177,8 +177,18 @@ def _bounded_lines(fh, max_line_len: int = MAX_LINE_LEN, chunk_size: int = 65536
             yield line
         if len(buf) > max_line_len:
             buf = ""  # drop the oversized partial line; resync at next newline
+    # A tail with no trailing newline is a record the writer did not finish, so
+    # its last field is cut at an arbitrary byte. Every body regex ends in an
+    # open tail and a hex value is a long run of acceptable characters, so the
+    # record would parse with a SHORTENED number rather than be rejected:
+    # `rv=0x24f37de` cut by two bytes yields retval 0x24f37 with returned=True,
+    # and an operand cut by one yields a different value at the same pc. A
+    # sample controls how long it runs before CAPE's timeout-kill, and so where
+    # the log stops. Dropping it loses exactly the one record that cannot be
+    # trusted. Observed on analyses/123/files/drtrace.8548.4732.log, which ends
+    # mid-record at 13,383,418 bytes.
     if buf:
-        yield buf
+        logger.debug("dropping a %d-char unterminated tail: truncated mid-record", len(buf))
 
 
 def parse_cmplog_files(paths: Iterable[Path], max_records: int | None = None) -> list[CmpRecord]:
