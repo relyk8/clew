@@ -619,32 +619,41 @@ TEMPORAL_SEQ_SPAN = 256
 TEMPORAL_BASE_CONFIDENCE = 0.9
 
 
-def _thread_timeline(trace) -> dict[int, list]:
+def _thread_timeline(trace) -> dict[tuple, list]:
     """Per-thread comparisons ordered by the client's global sequence number.
+
+    Keyed on `(pid, tid)`, not on `tid` alone. Windows recycles a thread id once
+    the thread exits and that happens within one analysis: task 130 has six tids
+    each used by two processes, with overlapping `seq` ranges because `seq`
+    restarts at 1 per process. Keyed on `tid` alone, two processes' records
+    merged into one timeline and the temporal pass bound comparisons from one
+    process to a call in another -- ranked ABOVE proximity, because the binding
+    claims to be observed rather than guessed.
 
     Comparisons with no seq (a legacy cmplog log) are excluded: without ordering
     there is nothing to bind temporally, and the proximity join already covers
     them.
     """
-    timeline: dict[int, list] = {}
+    timeline: dict[tuple, list] = {}
     for record in trace.comparisons:
         if record.seq is None:
             continue
-        timeline.setdefault(record.tid, []).append(record)
+        timeline.setdefault((record.pid, record.tid), []).append(record)
     for records in timeline.values():
         records.sort(key=lambda r: r.seq)
     return timeline
 
 
-def _next_call_seq(trace) -> dict[int, list[int]]:
+def _next_call_seq(trace) -> dict[tuple, list[int]]:
     """Per-thread sorted seqs at which a traced call was entered.
 
     Used as the stop bound: once another traced API is entered, subsequent
-    comparisons are about that call, not the previous one.
+    comparisons are about that call, not the previous one. Keyed on
+    `(pid, tid)` for the thread-id recycling reason in `_thread_timeline`.
     """
-    starts: dict[int, list[int]] = {}
+    starts: dict[tuple, list[int]] = {}
     for call in trace.calls:
-        starts.setdefault(call.tid, []).append(call.seq)
+        starts.setdefault((call.pid, call.tid), []).append(call.seq)
     for seqs in starts.values():
         seqs.sort()
     return starts
@@ -725,14 +734,14 @@ def merge_temporal_comparisons(
     for call in trace.calls:
         if not call.returned:
             continue
-        records = timeline.get(call.tid)
+        records = timeline.get((call.pid, call.tid))
         if not records:
             continue
 
         # Stop at the next traced call entered on this thread: past that point
         # the comparisons belong to it.
         limit = None
-        for seq in call_starts.get(call.tid, []):
+        for seq in call_starts.get((call.pid, call.tid), []):
             if seq > call.return_seq:
                 limit = seq
                 break

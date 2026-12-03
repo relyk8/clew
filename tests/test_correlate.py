@@ -983,3 +983,41 @@ def test_an_unrelated_self_test_does_not_fabricate_a_retarget():
     (cv,) = record["candidates"][0]["candidate_values"]
     assert cv["value"] == 0x3E8
     assert cv["retarget_to"] is None, f"fabricated retarget {cv['retarget_to']!r} from ebx"
+
+
+def test_a_recycled_thread_id_does_not_merge_two_processes(tmp_path):
+    """Windows reuses a thread id after the thread exits; `seq` restarts per
+    process. Keyed on `tid` alone those two facts combine into a fabricated
+    ordering claim.
+
+    Measured on CAPE task 130: six thread ids are each used by two processes,
+    with overlapping `seq` ranges. One such pair had tid 8076 under pid 4952
+    (11,943 records, seq 13-11955) and pid 8928 (2 records, seq 65-66), so the
+    merged timeline interleaved them. The temporal pass then bound one
+    process's comparisons to the other's call and ranked it ABOVE proximity,
+    because a temporal binding asserts "this executed after that returned, on
+    that thread" -- which for that pairing is not true.
+    """
+    from clew.channels.cape.correlate import merge_temporal_comparisons
+    from clew.channels.cape.drtrace_parse import parse_drtrace_files
+
+    # Two processes, same tid, overlapping seq. Process B's call is the one the
+    # candidate sits at; process A's comparison must not bind to it.
+    (tmp_path / "drtrace.1000.77.log").write_text(
+        "# drtrace v1 pid=1000 tid=77\n"
+        "T77 pc=0x401100 cmp seq=66 src0=reg:eax=0xdead src1=imm=0xbeef jcc=jz\n"
+    )
+    (tmp_path / "drtrace.2000.77.log").write_text(
+        "# drtrace v1 pid=2000 tid=77\n"
+        "C seq=64 T77 api=IsDebuggerPresent site=0x401005 a0=0x0\n"
+        "R seq=65 T77 api=IsDebuggerPresent site=0x401005 rv=0x1\n"
+    )
+    trace = parse_drtrace_files(sorted(tmp_path.glob("drtrace.*.log")))
+
+    assert {c.pid for c in trace.calls} == {2000}
+    assert {r.pid for r in trace.comparisons} == {1000}
+
+    record = _retval_record()
+    merge_temporal_comparisons(record, trace)
+    bound = record["candidates"][0].get("comparison_candidates", [])
+    assert bound == [], f"bound another process's comparison: {bound}"

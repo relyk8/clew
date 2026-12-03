@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Iterable
 
@@ -49,6 +49,12 @@ _R_RE = re.compile(
     r"^R\s+seq=(\d+)\s+T(\d+)\s+api=(\w{1,64})\s+site=(0x[0-9a-fA-F]+)"
     r"\s+rv=(0x[0-9a-fA-F]+)(.*)$"
 )
+# Every log file opens with `# drtrace v1 pid=<n> tid=<n>`, or `... modules` for
+# the module table. The pid is the only thing that distinguishes one process's
+# records from another's after the merge, because `seq` restarts per process and
+# a thread id can be recycled by a later process in the same analysis.
+_HEADER_RE = re.compile(r"^#\s*drtrace\s+v\d+\s+pid=(\d+)")
+
 _CAPPED_RE = re.compile(r"^#\s*capped\s+api=(\w{1,64})\s+site=(0x[0-9a-fA-F]+)\s+after\s+(\d+)")
 # The comparison bound's two markers. `vcapped` is written when a site first
 # saturates and is flushed immediately, so it survives a timeout-kill;
@@ -96,6 +102,9 @@ class ModuleRecord:
     base: int
     end: int
     name: str | None
+    # Which process logged this. `seq` restarts at 1 per process, so without it
+    # records from different processes are indistinguishable after the merge.
+    pid: int | None = None
 
     def contains(self, pc: int) -> bool:
         return self.base <= pc < self.end
@@ -110,8 +119,17 @@ class ApiCall:
     return respectively. `out_strings` is where out-parameters land -- values the
     environment supplied that exist nowhere in the binary.
 
-    `site` is the return address in the caller, so it joins directly against a
-    static candidate's `call_site_va`.
+    `site` is the return address in the caller, which is a few bytes ABOVE the
+    static candidate's `call_site_va`. The two do NOT join on equality -- see
+    `match_call_site` in correlate.py, which searches for the nearest call site
+    within one call instruction below it. A naive equality match yields zero
+    hits on every sample while looking like a sample that simply was not
+    observed.
+
+    `tid` is not unique on its own. Windows recycles a thread id once the
+    thread exits, and this happens inside a single analysis: task 130 has six
+    tids each used by two processes, with overlapping `seq` ranges. Key on
+    `(pid, tid)`.
     """
 
     seq: int
@@ -123,6 +141,7 @@ class ApiCall:
     return_seq: int | None = None
     retval: int | None = None
     out_strings: dict[int, str] = field(default_factory=dict)
+    pid: int | None = None
 
     @property
     def returned(self) -> bool:
@@ -241,6 +260,7 @@ def parse_drtrace_lines(lines: Iterable[str], max_records: int | None = None) ->
     cap = MAX_RECORDS if max_records is None else max_records
     unlimited = cap == 0
     trace = Trace()
+    pid: int | None = None
     # Per-thread stack of in-flight calls, so nesting pairs correctly.
     pending: dict[int, list[dict]] = {}
     total = 0
@@ -257,6 +277,10 @@ def parse_drtrace_lines(lines: Iterable[str], max_records: int | None = None) ->
             break
 
         if stripped.startswith("#"):
+            m = _HEADER_RE.match(stripped)
+            if m:
+                pid = int(m.group(1))
+                continue
             m = _CAPPED_RE.match(stripped)
             if m:
                 trace.capped.append(
@@ -383,6 +407,17 @@ def parse_drtrace_lines(lines: Iterable[str], max_records: int | None = None) ->
                 )
             )
     trace.calls.sort(key=lambda c: c.seq)
+
+    # Stamp the owning process onto every record. One call of this function
+    # reads one file, which is one thread of one process, so the header's pid
+    # applies to everything it produced. Done in one pass at the end rather
+    # than threaded through each construction site, since the records are
+    # frozen and the pid is constant for the whole file.
+    if pid is not None:
+        trace.modules[:] = [replace(m, pid=pid) for m in trace.modules]
+        trace.calls[:] = [replace(c, pid=pid) for c in trace.calls]
+        trace.comparisons[:] = [replace(r, pid=pid) for r in trace.comparisons]
+
     if forwarder_hops:
         logger.debug(
             "collapsed %d forwarder hop(s): one call reaching a wrapped API through "

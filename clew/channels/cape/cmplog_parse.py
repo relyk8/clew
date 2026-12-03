@@ -85,6 +85,11 @@ class CmpRecord:
     operands: list[Operand]
     seq: int | None = None
     jcc: str | None = None
+    # Which process logged this, from the drtrace header; None for a cmplog log.
+    # `seq` restarts at 1 per process and Windows recycles a thread id once the
+    # thread exits, so neither `seq` nor `tid` identifies a timeline on its own
+    # after several processes are merged. Key on `(pid, tid)`.
+    pid: int | None = None
 
 
 def _parse_operand(token: str) -> Operand | None:
