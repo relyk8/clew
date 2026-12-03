@@ -259,7 +259,17 @@ class CapeClient:
         files_dir = Path(storage_root) / str(task_id) / "files"
         try:
             for kind in ("drtrace", "cmplog"):
-                logs = sorted(files_dir.glob(f"{kind}.*.log"))
+                # Module tables first. `sorted()` puts `<kind>.<pid>.modules.log`
+                # after every thread log for that pid ("m" sorts above digits),
+                # so the module table was the first thing a record cap dropped
+                # -- and losing it does not merely lose modules, it makes
+                # main_module unresolvable and PCs pass through unrebased. The
+                # table is a handful of lines per process and the thread logs
+                # run to hundreds of MB.
+                logs = sorted(
+                    files_dir.glob(f"{kind}.*.log"),
+                    key=lambda q: ("modules" not in q.name, q.name),
+                )
                 if logs:
                     return logs, kind
             return [], None

@@ -198,13 +198,26 @@ class Trace:
     comparisons: list[CmpRecord] = field(default_factory=list)
     capped: list[CappedNotice] = field(default_factory=list)
     cmp_capped: list[CmpCapNotice] = field(default_factory=list)
+    # Whether the record cap stopped the parse. Without it a budget-truncated
+    # trace is indistinguishable from a complete one: the counts look like
+    # facts, correlate_trace never asks, and the CLI prints them as totals. A
+    # hostile sample chooses its thread count and record volume, so it chooses
+    # whether this fires.
+    truncated: bool = False
+    # Lines the cap was actually charged for. `total` counts both the C and the
+    # R of a call while a matched pair yields one ApiCall, and a
+    # forwarder-collapsed C yields none, so re-deriving the spend from the
+    # survivors undercounts it and lets the real spend run past the declared
+    # bound -- measured at 2x on a call-heavy trace.
+    records_consumed: int = 0
 
     def main_module(self, sample_name: str | None = None) -> ModuleRecord | None:
         """The sample's own module, whose base is what PCs rebase against.
 
         Prefers an exact name match on the submitted sample, then the sole `.exe`
-        module, then the first `.exe` logged (DR reports the main executable
-        first). Returns None when no candidate remains.
+        module. Returns None when neither applies, because "DR reports the main
+        executable first" holds within one process and does not survive the
+        merge across them.
 
         The instrumentation's own modules are never candidates. A truncated
         module table can hold no `.exe` record at all, and the previous fallback
@@ -272,10 +285,11 @@ def parse_drtrace_lines(lines: Iterable[str], max_records: int | None = None) ->
         stripped = line.strip()
         if not stripped:
             continue
-        if not unlimited and total >= cap:
-            logger.warning("drtrace record cap (%d) reached; truncating", cap)
-            break
-
+        # The comment dispatch runs BEFORE the cap check, so the cap notices
+        # always survive. They are the records that tell a consumer the counts
+        # are lower bounds, and dropping them was strictly the wrong trade:
+        # they are few, they are never charged to the budget, and losing them
+        # turns a known truncation into an unknown one.
         if stripped.startswith("#"):
             m = _HEADER_RE.match(stripped)
             if m:
@@ -309,6 +323,23 @@ def parse_drtrace_lines(lines: Iterable[str], max_records: int | None = None) ->
                     )
                 )
             continue
+
+        # Record lines only from here, so the cap never costs a notice it has
+        # already reached. Notices BEYOND the break are still unread, because
+        # the loop stops rather than scanning on -- `# cmphits` is written at
+        # thread exit and so is always past a cap that fired. Reading the rest
+        # of a 573 MB log to collect a handful of comments would trade the
+        # bound this cap exists to provide; `truncated` is what tells a
+        # consumer the notices are incomplete too.
+        if not unlimited and total >= cap:
+            logger.warning(
+                "drtrace record cap (%d) reached after %d charged lines; truncating "
+                "-- Trace.truncated is set and the counts are lower bounds",
+                cap,
+                total,
+            )
+            trace.truncated = True
+            break
 
         head = stripped[0]
         if head == "M":
@@ -407,6 +438,7 @@ def parse_drtrace_lines(lines: Iterable[str], max_records: int | None = None) ->
                 )
             )
     trace.calls.sort(key=lambda c: c.seq)
+    trace.records_consumed = total
 
     # Stamp the owning process onto every record. One call of this function
     # reads one file, which is one thread of one process, so the header's pid
@@ -441,9 +473,20 @@ def parse_drtrace_files(paths: Iterable[Path], max_records: int | None = None) -
         # The cap is a budget across all files, not per file: a hostile sample
         # can choose how many threads it spawns, and therefore how many logs
         # there are to read.
-        used = len(merged.comparisons) + len(merged.calls) + len(merged.modules)
+        # Charged in lines actually consumed, not re-derived from survivors: a
+        # matched call pair costs two lines and yields one ApiCall, and a
+        # forwarder-collapsed C costs one and yields none, so the old
+        # re-derivation let the real spend run to about 2x the declared bound on
+        # a call-heavy trace.
+        used = merged.records_consumed
         if not unlimited and used >= cap:
-            logger.warning("drtrace record cap (%d) reached; skipping remaining files", cap)
+            logger.warning(
+                "drtrace record cap (%d) reached after %d charged lines; skipping "
+                "remaining files -- Trace.truncated is set",
+                cap,
+                used,
+            )
+            merged.truncated = True
             break
         try:
             with Path(path).open(encoding="utf-8", errors="replace") as fh:
@@ -458,6 +501,8 @@ def parse_drtrace_files(paths: Iterable[Path], max_records: int | None = None) -
         merged.comparisons.extend(part.comparisons)
         merged.capped.extend(part.capped)
         merged.cmp_capped.extend(part.cmp_capped)
+        merged.records_consumed += part.records_consumed
+        merged.truncated = merged.truncated or part.truncated
 
     merged.modules.sort(key=lambda m: m.seq)
     merged.calls.sort(key=lambda c: c.seq)

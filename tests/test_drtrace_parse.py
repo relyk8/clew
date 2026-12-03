@@ -424,3 +424,54 @@ def test_a_truncated_comparison_operand_is_not_accepted_as_a_shorter_value(tmp_p
     cut = tmp_path / "drtrace.2.1.log"
     cut.write_text(full.rstrip("\n")[:-8])  # cuts into the operand run
     assert parse_drtrace_files([cut]).comparisons == []
+
+
+def test_the_record_cap_does_not_discard_a_notice_it_has_reached():
+    """The cap check used to precede the comment dispatch, so once the budget
+    tripped every remaining `# capped` line was dropped -- the records that
+    tell a consumer the counts are lower bounds. They are few and are never
+    charged to the budget, so dropping them was strictly the wrong trade.
+
+    Notices past the break are still unread, since the loop stops rather than
+    scanning on; `truncated` is what signals that.
+    """
+    log = (
+        "# drtrace v1 pid=1 tid=1\n"
+        "T1 pc=0x00401100 cmp seq=1 src0=reg:eax=0x1 src1=imm=0x2 jcc=jz\n"
+        "T1 pc=0x00401200 cmp seq=2 src0=reg:eax=0x3 src1=imm=0x4 jcc=jz\n"
+        "# capped api=GetTickCount site=0x00401000 after 64\n"
+        "T1 pc=0x00401300 cmp seq=3 src0=reg:eax=0x5 src1=imm=0x6 jcc=jz\n"
+    )
+    trace = parse_drtrace_lines(log.splitlines(), max_records=2)
+    assert trace.truncated is True
+    assert len(trace.comparisons) == 2
+    assert len(trace.capped) == 1, "the notice sits past the budget but was reached"
+
+
+def test_a_budget_truncated_trace_says_so():
+    """Trace had no truncation flag, so a capped parse was indistinguishable
+    from a complete one: the counts read as facts and the CLI prints them as
+    totals. A sample picks its own thread count and record volume.
+    """
+    log = (
+        "# drtrace v1 pid=1 tid=1\n"
+        "T1 pc=0x00401100 cmp seq=1 src0=reg:eax=0x1 src1=imm=0x2 jcc=jz\n"
+        "T1 pc=0x00401200 cmp seq=2 src0=reg:eax=0x3 src1=imm=0x4 jcc=jz\n"
+    )
+    assert parse_drtrace_lines(log.splitlines(), max_records=0).truncated is False
+    assert parse_drtrace_lines(log.splitlines(), max_records=1).truncated is True
+
+
+def test_the_budget_is_charged_in_lines_not_in_surviving_records():
+    """A matched call pair costs two lines and yields one ApiCall, so deriving
+    the spend from the survivors undercounted it and let the real spend run to
+    about twice the declared bound on a call-heavy trace.
+    """
+    log = "# drtrace v1 pid=1 tid=1\n" + "".join(
+        f"C seq={2*i+1} T1 api=GetTickCount site=0x0040{i:04x} a0=0x0\n"
+        f"R seq={2*i+2} T1 api=GetTickCount site=0x0040{i:04x} rv=0x1\n"
+        for i in range(10)
+    )
+    trace = parse_drtrace_lines(log.splitlines(), max_records=0)
+    assert len(trace.calls) == 10, "ten pairs yield ten calls"
+    assert trace.records_consumed == 20, "but cost twenty charged lines"
