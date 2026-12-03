@@ -1,8 +1,10 @@
 """Pure parser for the DynamoRIO `drtrace` client's logs.
 
-Channel 3's client (see `cape_packages/drtrace/drtrace.c` and its README for the
-frozen v1 format) emits four record types into per-thread text logs: module
-loads, API calls, API returns, and comparisons. This module does only the parse,
+Channel 3's client emits four record types into per-thread text logs: module
+loads, API calls, API returns, and comparisons. The client that actually runs
+is `drclient/drtrace.c` in the AriadneX repo; the copy under
+`cape_packages/drtrace/` here has diverged from it and is not the format's
+authority (see the notice at the top of its README). This module does only the parse,
 stdlib only, so its test runs offline with no network and no monkeypatch.
 
 The comparison record is identical to `cmplog`'s, so it is parsed by

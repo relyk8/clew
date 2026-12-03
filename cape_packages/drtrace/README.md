@@ -1,5 +1,25 @@
 # `drtrace` — Clew Channel 3 DynamoRIO client
 
+> **This copy is not the client that runs. Do not read it as the log format's
+> authority, and do not build from it.**
+>
+> The live client is `drclient/drtrace.c` in the AriadneX repo, which is where
+> it is developed, built and deployed from. As of 2026-12-03 the two have
+> diverged substantially: this copy is 691 lines against the live 1,243, and its
+> generated `api_table.h` holds 88 names against the live 224, because it
+> predates the state-altering API set, the directives mechanism, the per-thread
+> inflight deduplication and the comparison bound. Its `api_table.h` is also
+> produced by a different generator (`scripts/gen_api_table.py` here against
+> `scripts/gen_drclient_api_table.py` there).
+>
+> This has already cost something: an audit of the host parsers on 2026-12-03
+> grepped this file, found no `# vcapped` or `# cmphits` markers, and reported
+> that the parsers accept a format no tracer emits. The live client emits both.
+>
+> Which repo should own the client is an open question, not an oversight, and it
+> matters because this is the public repo. Until it is settled, treat anything
+> here as history.
+
 Successor to `cmplog`. Where `cmplog` logged only comparison operands, `drtrace`
 also traces the Windows API calls that produce the values being compared, so
 Channel 3 becomes a **candidate producer** — a peer of Channel 2 — rather than a
