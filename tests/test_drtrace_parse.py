@@ -339,3 +339,37 @@ R seq=13 T1 api=GetTickCount site=0x00401005 rv=0x1
 """
     calls = sorted(_parse(log).calls, key=lambda c: c.seq)
     assert [(c.site, c.retval) for c in calls] == [(0x401005, 0x1), (0x402005, 0x2)]
+
+
+def test_main_module_never_resolves_to_the_tracers_own_dll():
+    """DynamoRIO loads itself and the client into the target process.
+
+    Both appear in the module table beside the sample's real modules, so a
+    truncated table holding no sample `.exe` previously resolved the sample's
+    own module to `drtrace.dll` -- observed on CAPE task 136 pid 6256, where
+    every pc was then scoped and rebased against the client's extent.
+
+    The instrumentation is excluded as a candidate even when it is the only
+    thing left, and even when its name is the one asked for.
+    """
+    log = """\
+# drtrace v1 pid=1 modules
+M seq=1 base=0x6a000000 end=0x6a0c0000 name=""" + _hex("drtrace.dll") + """
+M seq=2 base=0x71000000 end=0x71400000 name=""" + _hex("dynamorio.dll") + """
+"""
+    trace = _parse(log)
+    assert len(trace.modules) == 2, "both records should still parse"
+    assert trace.main_module() is None
+    assert trace.main_module("drtrace.dll") is None
+
+
+def test_the_sample_still_resolves_alongside_the_tracers_modules():
+    """The exclusion must not shadow a real sample sharing the table with it."""
+    log = """\
+# drtrace v1 pid=1 modules
+M seq=1 base=0x6a000000 end=0x6a0c0000 name=""" + _hex("drtrace.dll") + """
+M seq=2 base=0x00400000 end=0x00410000 name=""" + _hex("sample.exe") + """
+"""
+    trace = _parse(log)
+    assert trace.main_module().name == "sample.exe"
+    assert trace.main_module("sample.exe").base == 0x00400000

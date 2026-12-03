@@ -237,14 +237,27 @@ def resolve_module_base(
     empty correlation indistinguishable from a sample that defeated
     instrumentation.
 
-    None means "no module table" (a legacy cmplog log), and PCs pass through
-    unrebased -- correct when the module loaded at its preferred base, which is
-    what the proven task-11 autoit3 run did.
+    None has three causes and they are not equally benign, so the two that are
+    not "no module table" are logged rather than passed over silently. A legacy
+    cmplog log has no table at all, and PCs passing through unrebased is correct
+    there, which is what the proven task-11 autoit3 run did. A table that exists
+    but does not resolve to the sample means either the submitted name is absent
+    from it or several processes' tables merged and the choice is ambiguous; PCs
+    then pass through unrebased too, but on an assumption nobody checked, and the
+    caller deserves to know which situation it is in.
     """
     if explicit is not None:
         return explicit
     main = trace.main_module(sample_name(record))
     if main is None:
+        if trace.modules:
+            logger.warning(
+                "correlate: %d module records logged but none resolve to the sample "
+                "(%s); PCs pass through unrebased, which is only right if the module "
+                "loaded at its preferred base. Pass --module-base to be sure.",
+                len(trace.modules),
+                sample_name(record) or "no sample name given",
+            )
         return None
     logger.info(
         "correlate: rebasing from the logged module table (%s @ 0x%x)",
