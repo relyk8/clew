@@ -952,3 +952,34 @@ def test_return_value_retarget_skipped_when_return_not_observed():
 
     assert record["candidates"][0]["candidate_values"] == []
     assert record["candidates"][0]["comparison_operator"] == "less_than"
+
+
+def test_an_unrelated_self_test_does_not_fabricate_a_retarget():
+    """`test ebx, ebx` after a return must not set retarget_to.
+
+    constant_operand's Rule 2 returns on a == b before the rules that require
+    an operand to equal the observed output, and value equality is a proxy for
+    operand identity: every `test r, r` satisfies it for any register. By the
+    time the retarget is derived, _comparison_entry has dropped Operand.kind
+    and Operand.reg, so the registers are indistinguishable and the guard has
+    to live at the call site of constant_operand.
+
+    Without it, a sample that stores GetTickCount's return and then flag-tests
+    an unrelated register gets a directive telling a fuzzer to force the tick
+    count to that register's value, at confidence 0.95, with nothing in the
+    record marking it as a guess.
+    """
+    from clew.channels.cape.correlate import merge_temporal_comparisons
+    from clew.channels.cape.drtrace_parse import Trace
+
+    record = _retval_record_with_value(0x3E8)
+    trace = Trace(
+        calls=[_call(api="GetTickCount", site=0x401005, seq=10, retval=0x3E8)],
+        # test ebx, ebx -- both operands 0, neither is the observed 0x3e8.
+        comparisons=[_cmp_at(seq=12, opcode="test", jcc="jz", a=0x0, b=0x0)],
+    )
+    merge_temporal_comparisons(record, trace)
+
+    (cv,) = record["candidates"][0]["candidate_values"]
+    assert cv["value"] == 0x3E8
+    assert cv["retarget_to"] is None, f"fabricated retarget {cv['retarget_to']!r} from ebx"

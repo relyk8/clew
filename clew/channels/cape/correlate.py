@@ -663,6 +663,19 @@ def _fill_return_retarget(candidate: dict, top: dict, retval: int | None) -> Non
     on the output, or the observed return is not among its recorded values --
     static-only candidates included, whose return was never seen this run.
     """
+    # The comparison must demonstrably involve the observed return before its
+    # operands can be read as this check's threshold. `constant_operand`'s
+    # Rule 5 says exactly this ("a comparison on neither operand is most likely
+    # about some other value and must not be read as this check's threshold"),
+    # but its Rule 2 returns on a == b first, and value equality is a proxy for
+    # operand identity: every `test r, r` satisfies it for any register, not
+    # only the one holding the return. `_comparison_entry` has already dropped
+    # Operand.kind and Operand.reg by this point, so `test eax, eax` and
+    # `test ebx, ebx` are indistinguishable here and the guard has to be the
+    # weaker value test. Without it an unrelated flag test sitting first after
+    # the return fabricates a retarget directive at confidence 0.95.
+    if retval is None or f"0x{retval:x}" not in {top["cmp_operand_a"], top["cmp_operand_b"]}:
+        return
     attributed = constant_operand(top["cmp_operand_a"], top["cmp_operand_b"], retval)
     if attributed is None:
         return
