@@ -687,10 +687,26 @@ def correlate_trace(
 # because the client consumes a number whether or not it writes the record, so a
 # dropped observation leaves a numbered gap.
 #
-# 256 preserves the old reach. Measured over 145 thread-files from CAPE tasks
-# 119, 121, 130, 133, 135 and 139, the distance from a return to its Nth
-# following comparison on the same thread was a median of 15 and p90 of 81 at
-# N=1, rising to a median of 62 and p90 of 207 at N=32.
+# 256 preserves the old REACH and widens the admitted SET, and those are two
+# different things that an earlier version of this comment conflated. Measured
+# over 145 thread-files from CAPE tasks 119, 121, 130, 133, 135 and 139, the
+# distance from a return to its Nth following comparison on the same thread was
+# a median of 15 and p90 of 81 at N=1, rising to a median of 62 and p90 of 207
+# at N=32 -- so 256 reaches about as far in program order as the old 32-record
+# rule typically did. But comparisons are dense (the gap between consecutive
+# ones on a thread is a median of 1), so 256 seq admits up to 256 records where
+# the old rule stopped at 32. Measured end to end on the al-khaser trace, task
+# 84: one call site went from 32 records admitted to 153, and from 20 bound
+# comparisons to 68.
+#
+# That widening is deliberate and defensible, because every record it admits
+# satisfies the claim this binding makes -- it executed after that return, on
+# that thread, before any other traced call, which the `limit` bound enforces
+# independently. The old cap of 32 was arbitrary with respect to that claim.
+# What to watch is that a temporal binding outranks every proximity guess, so a
+# wider window promotes more comparisons into the strongest evidence class;
+# `nearness` decays across the band to keep the far ones ranked below the near
+# ones.
 TEMPORAL_SEQ_SPAN = 256
 
 # A temporally-bound comparison starts here, above every proximity confidence
