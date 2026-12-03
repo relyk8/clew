@@ -295,9 +295,19 @@ FLOSS_MIN_LENGTH = 4  # the pipeline uses run_floss's default; in the key
 DEFAULT_FLOSS_CACHE = ".floss_cache"
 
 
+FLOSS_VERSION_UNKNOWN = "unknown"
+
+
 def _floss_version() -> str:
     """Installed flare-floss version (part of the cache key: a FLOSS upgrade can
-    change emulation output, so it must invalidate)."""
+    change emulation output, so it must invalidate).
+
+    Returns FLOSS_VERSION_UNKNOWN when neither the package metadata nor the
+    module attribute answers. That sentinel is a cache REFUSAL, not a version:
+    see _floss_cache_read and _floss_cache_write. Keyed on it, two different
+    FLOSS releases would hash alike and stale emulated strings would be reused
+    silently -- the exact outcome FlossCacheStale exists to halt the run over.
+    """
     try:
         from importlib.metadata import version
 
@@ -307,9 +317,9 @@ def _floss_version() -> str:
     try:
         import floss
 
-        return str(getattr(floss, "__version__", "unknown"))
+        return str(getattr(floss, "__version__", FLOSS_VERSION_UNKNOWN))
     except Exception:
-        return "unknown"
+        return FLOSS_VERSION_UNKNOWN
 
 
 def _file_sha256(path) -> str:
@@ -370,6 +380,17 @@ def _floss_cache_read(sha, sigs_path, cache_dir):
     Raise FlossCacheStale if an entry exists but its stored key disagrees. The
     stale check runs BEFORE importing FLOSS, so it's exercised offline.
     """
+    if _floss_version() == FLOSS_VERSION_UNKNOWN:
+        # The version is a key component and the key is the only thing standing
+        # between a FLOSS upgrade and reused emulation output. Unknown cannot
+        # distinguish two releases, so an entry written under one would be
+        # served under the other with the keys matching and no stale raised.
+        # Refuse the cache instead of keying on a sentinel.
+        _log.warning(
+            "FLOSS: version undetermined, so the cache cannot be keyed safely; "
+            "treating as a miss and not writing an entry"
+        )
+        return None
     cache_dir = Path(cache_dir)
     data_path = cache_dir / f"{sha}.floss.json"
     key_path = cache_dir / f"{sha}.floss.key.json"
@@ -397,6 +418,12 @@ def _floss_cache_write(result, sha, sigs_path, cache_dir) -> None:
     Best-effort: a write failure warns but does not fail the pipeline."""
     from floss.render.json import render as render_floss_json
 
+    if _floss_version() == FLOSS_VERSION_UNKNOWN:
+        # Writing an entry keyed on the sentinel would make it readable under a
+        # different FLOSS release with the keys matching. Nothing is written, so
+        # the next run re-emulates rather than reusing output it cannot date.
+        _log.warning("FLOSS: version undetermined, not writing a cache entry")
+        return
     cache_dir = Path(cache_dir)
     try:
         cache_dir.mkdir(parents=True, exist_ok=True)

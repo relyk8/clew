@@ -433,3 +433,56 @@ def test_capa_path_defaults_respect_env(monkeypatch):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def test_an_undetermined_floss_version_refuses_the_cache(tmp_path, monkeypatch, caplog):
+    """The version is a cache-key component and the key is the only thing
+    standing between a FLOSS upgrade and reused emulation output.
+
+    `_floss_version` falls back to a sentinel when neither the package
+    metadata nor the module attribute answers. Keyed on that sentinel, two
+    different FLOSS releases hash alike, the stored key matches, and stale
+    emulated strings are served with no FlossCacheStale raised -- which is the
+    one thing that cache is designed to halt the run over. The sentinel is
+    therefore a refusal, not a version.
+    """
+    import json
+    import logging
+
+    from clew import pipeline as P
+
+    sha = "a" * 64
+    # A complete, valid entry on disk under the sentinel version.
+    (tmp_path / f"{sha}.floss.json").write_text("{}")
+    monkeypatch.setattr(P, "_floss_version", lambda: P.FLOSS_VERSION_UNKNOWN)
+    (tmp_path / f"{sha}.floss.key.json").write_text(
+        json.dumps(P._floss_cache_key(sha, None), indent=2, sort_keys=True)
+    )
+
+    # The key on disk MATCHES, so without the gate this would be served.
+    with caplog.at_level(logging.WARNING):
+        assert P._floss_cache_read(sha, None, tmp_path) is None
+    assert any("cannot be keyed safely" in r.message for r in caplog.records)
+
+
+def test_a_known_floss_version_still_uses_the_cache(tmp_path, monkeypatch):
+    """The gate must not disable caching wherever the version does resolve."""
+    import json
+
+    import pytest
+
+    from clew import pipeline as P
+
+    sha = "b" * 64
+    monkeypatch.setattr(P, "_floss_version", lambda: "3.1.1")
+    (tmp_path / f"{sha}.floss.key.json").write_text(
+        json.dumps(P._floss_cache_key(sha, None), indent=2, sort_keys=True)
+    )
+    # No data file, so this is a miss rather than a hit -- but it got past the
+    # gate to reach the miss, which is what this asserts.
+    assert P._floss_cache_read(sha, None, tmp_path) is None
+    # And a key mismatch still raises rather than being silently refused.
+    (tmp_path / f"{sha}.floss.json").write_text("{}")
+    (tmp_path / f"{sha}.floss.key.json").write_text(json.dumps({"floss_version": "9.9.9"}))
+    with pytest.raises(P.FlossCacheStale):
+        P._floss_cache_read(sha, None, tmp_path)
