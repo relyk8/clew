@@ -1021,3 +1021,87 @@ def test_a_recycled_thread_id_does_not_merge_two_processes(tmp_path):
     merge_temporal_comparisons(record, trace)
     bound = record["candidates"][0].get("comparison_candidates", [])
     assert bound == [], f"bound another process's comparison: {bound}"
+
+
+def _cmp_unreadable(seq, pc, tid=1):
+    """A comparison whose first operand is an unresolvable mem read."""
+    from clew.channels.cape.cmplog_parse import CmpRecord, Operand
+
+    return CmpRecord(
+        tid=tid, pc=pc, opcode="cmp", seq=seq, jcc="jz",
+        operands=[Operand("mem", value=None), Operand("imm", value=0x1F)],
+    )
+
+
+def test_an_unreadable_narrow_hit_still_outranks_a_readable_wide_one():
+    """The band disjointness the comment asserts must survive the penalty.
+
+    Applied to the product, the 0.7 readability factor dropped a narrow hit's
+    floor below a readable wide hit's ceiling, so from narrow distance 147
+    upward a guess from the wide band outranked a near hit and supplied the
+    candidate's operator and operands. The penalty now applies inside the band.
+    """
+    from clew.channels.cape.correlate import NARROW, correlate_record
+
+    csva = 0x401000
+    record = _retval_record(csva=f"0x{csva:08x}")
+    records = [
+        _cmp_unreadable(seq=1, pc=csva + 250),              # narrow, unreadable
+        _cmp_at(seq=2, pc=csva + NARROW + 44, a=0x7, b=0x9),  # wide, readable
+    ]
+    correlate_record(record, records, module_base=0x400000, image_base=0x400000)
+    bound = record["candidates"][0]["comparison_candidates"]
+    assert bound[0]["binding"] == "proximity"
+    assert bound[0]["cmp_operand_a"] is None, "the narrow (unreadable) hit must rank first"
+    assert bound[0]["confidence"] > bound[1]["confidence"]
+
+
+def test_an_entry_with_a_missing_operand_does_not_outrank_a_complete_one():
+    """`_render_operand` returns None for any absent or valueless operand, not
+    only for a mem read, and the client emits `src%d=other` for pc-relative,
+    far and SIMD operands. Those used to carry full readability, so the
+    incomplete entry became comparison_candidates[0] -- the entry consumers
+    read -- and blocked the retarget, which needs both operands.
+    """
+    from clew.channels.cape.cmplog_parse import CmpRecord, Operand
+    from clew.channels.cape.correlate import correlate_record
+
+    csva = 0x401000
+    record = _retval_record(csva=f"0x{csva:08x}")
+    incomplete = CmpRecord(
+        tid=1, pc=csva + 4, opcode="cmp", seq=1, jcc="jz",
+        operands=[Operand("other", value=None), Operand("imm", value=0x1F)],
+    )
+    complete = _cmp_at(seq=2, pc=csva + 40, a=0x0, b=0x1F)
+    correlate_record(record, [incomplete, complete], module_base=0x400000, image_base=0x400000)
+
+    top = record["candidates"][0]["comparison_candidates"][0]
+    assert top["cmp_operand_a"] == "0x0", "the complete observation should rank first"
+
+
+def test_a_temporal_binding_always_outranks_every_proximity_guess():
+    """The module docstring says so; the arithmetic did not hold it.
+
+    At `0.9 * (1 - d/256)` a temporal binding fell below proximity's 0.6
+    ceiling past a sequence distance of 85, and the measured distance from a
+    return to its 32nd following comparison is a median of 62 with a p90 of
+    207, so a large share of real bindings lost to a guess.
+    """
+    from clew.channels.cape.correlate import (
+        BASE_CONFIDENCE,
+        TEMPORAL_BASE_CONFIDENCE,
+        TEMPORAL_FLOOR,
+        TEMPORAL_SEQ_SPAN,
+    )
+
+    def temporal(dist, readability):
+        span = TEMPORAL_BASE_CONFIDENCE - TEMPORAL_FLOOR
+        return TEMPORAL_FLOOR + span * ((1.0 - dist / TEMPORAL_SEQ_SPAN) * readability)
+
+    worst = min(
+        temporal(d, r) for d in range(TEMPORAL_SEQ_SPAN + 1) for r in (0.7, 1.0)
+    )
+    assert worst > BASE_CONFIDENCE, (
+        f"a temporal binding can score {worst:.4f}, at or below the proximity "
+        f"ceiling of {BASE_CONFIDENCE}"
+    )

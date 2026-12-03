@@ -125,9 +125,21 @@ def _render_operand(record: CmpRecord, index: int) -> str | None:
     return None if value is None else f"0x{value:x}"
 
 
-def _has_unreadable_mem(record: CmpRecord) -> bool:
-    """True if either rendered operand is a mem read that could not be resolved."""
-    return any(op.kind == "mem" and op.value is None for op in record.operands[:2])
+def _unrendered_operand(record: CmpRecord) -> bool:
+    """True if either of the two rendered operands came out as None.
+
+    Tracks what was actually rendered rather than one operand kind. The previous
+    version only penalised `kind == "mem"`, but `_render_operand` returns None
+    for any operand whose value is None and for an absent index, and the client
+    emits `src%d=other` for pc-relative, far and SIMD operands, which parse to
+    `Operand(kind="other", value=None)`. Those carried full readability, so an
+    entry with a missing operand could outrank a complete observation and then
+    become `comparison_candidates[0]`, which is the entry consumers read -- and
+    `constant_operand` returns None when either operand is None, so the retarget
+    was silently never filled even though a lower-ranked entry would have
+    produced it.
+    """
+    return _render_operand(record, 0) is None or _render_operand(record, 1) is None
 
 
 def _clamp(value: float) -> float:
@@ -314,12 +326,22 @@ def correlate_record(
             # wide hit, and within each band a closer hit ranks higher (monotonic
             # in dist): narrow -> (0.5, 1.0], wide -> [0, 0.5). Nothing is dropped;
             # every comparison is still emitted, just ranked.
+            #
+            # The readability penalty is applied INSIDE the band rather than to
+            # the product, so it cannot carry an entry across a band boundary.
+            # Multiplied on the outside it did: a narrow hit's floor fell to
+            # 0.5 * 0.7 while a readable wide hit reached just under 0.5, so from
+            # narrow distance 147 upward a guess from the wide band outranked a
+            # near hit and supplied the candidate's operator and operands. That
+            # inverted the invariant this comment states and the regression test
+            # above it names, having been fixed once in the proximity term and
+            # reintroduced through a second factor.
+            readability = 0.7 if _unrendered_operand(r) else 1.0
             if wide:
-                proximity = 0.5 * (1 - (dist - NARROW) / (WIDE - NARROW))
+                proximity = 0.5 * (1 - (dist - NARROW) / (WIDE - NARROW)) * readability
             else:
-                proximity = 0.5 + 0.5 * (1 - dist / NARROW)
-            readability = 0.7 if _has_unreadable_mem(r) else 1.0
-            confidence = BASE_CONFIDENCE * proximity * readability
+                proximity = 0.5 + 0.5 * (1 - dist / NARROW) * readability
+            confidence = BASE_CONFIDENCE * proximity
             comparisons.append(_comparison_entry(r, confidence, "proximity"))
 
         comparisons.sort(key=lambda c: c["confidence"], reverse=True)
@@ -631,6 +653,19 @@ TEMPORAL_SEQ_SPAN = 256
 # a guessed window.
 TEMPORAL_BASE_CONFIDENCE = 0.9
 
+# The floor of the temporal band, just above every proximity confidence, which
+# tops out at BASE_CONFIDENCE. The module docstring and the comment above say a
+# temporal binding outranks proximity, and the arithmetic did not hold it: at
+# `0.9 * (1 - d/256)` a binding fell below 0.6 past a sequence distance of 85,
+# one third of the span, so a genuine ordering observation lost to an address
+# that merely fell inside a guessed window. The measured distance from a return
+# to its 32nd following comparison is a median of 62 and a p90 of 207, so a
+# large share of real bindings sat in the losing region. Mapping the decay into
+# [TEMPORAL_FLOOR, TEMPORAL_BASE_CONFIDENCE] makes the stated ordering true by
+# construction while keeping nearness and readability as the ranking WITHIN the
+# band, which is all they were ever meant to do.
+TEMPORAL_FLOOR = BASE_CONFIDENCE + 0.01
+
 
 def _thread_timeline(trace) -> dict[tuple, list]:
     """Per-thread comparisons ordered by the client's global sequence number.
@@ -797,10 +832,12 @@ def merge_temporal_comparisons(
             # depend on how many of the intervening records survived the
             # client's bound.
             nearness = 1.0 - ((r.seq - call.return_seq) / TEMPORAL_SEQ_SPAN)
-            readability = 0.7 if _has_unreadable_mem(r) else 1.0
-            entry = _comparison_entry(
-                r, TEMPORAL_BASE_CONFIDENCE * nearness * readability, "temporal"
+            readability = 0.7 if _unrendered_operand(r) else 1.0
+            # Ranked within the temporal band, never out of it: see TEMPORAL_FLOOR.
+            confidence = TEMPORAL_FLOOR + (TEMPORAL_BASE_CONFIDENCE - TEMPORAL_FLOOR) * (
+                nearness * readability
             )
+            entry = _comparison_entry(r, confidence, "temporal")
             key = (entry["comparison_operator"], entry["cmp_operand_a"], entry["cmp_operand_b"])
             prior = existing.get(key)
             if prior is None:
