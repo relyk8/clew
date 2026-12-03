@@ -12,7 +12,7 @@ def _restore_process_environment():
     clew.config.load_config() writes config-file values straight into
     os.environ, and ensure_bn_on_path() amends sys.path. Neither goes through
     monkeypatch, so those mutations outlive the test that triggered them. The
-    first CLI test to call main() therefore leaks the developer's real Binary
+    first CLI test to call main() therefore leaks the caller's real Binary
     Ninja Enterprise credentials into the whole pytest process, which makes
     `import binaryninja` succeed for every later test. BN-gated cases in
     test_oracle_grade.py then acquire a license seat and run a full al-khaser

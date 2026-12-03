@@ -26,7 +26,7 @@ schema mapping, rather than guessed at.
 
 Output: this module produces an *intermediate* artifact (BNCallSites ->
 JSON), NOT finished clew schema records. It has no values, no dataflow,
-no comparison operators — those fields get filled by later units once
+no comparison operators — those fields get filled by later stages once
 FLOSS values and MLIL dataflow exist to fill them. The intermediate JSON
 is independently testable and is the clean input to the dataflow bridge.
 A thin `to_partial_candidates()` helper is provided for the eventual

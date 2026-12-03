@@ -211,11 +211,10 @@ def test_main_module_prefers_the_named_sample_then_the_sole_exe():
 def test_main_module_refuses_to_guess_when_the_named_sample_is_absent():
     """A name miss must not resolve to some other process's executable.
 
-    This previously fell through to a positional pick. Measured on CAPE task
-    130, which merges 111 module tables each carrying its own seq==1 record and
-    its own .exe, that returned net.exe at 0xdb0000 while the real sample sat at
-    0x400000 -- and resolve_module_base would rebase every pc in the trace by
-    that delta. None is the honest answer; every caller handles it.
+    A task can merge over a hundred module tables, each carrying its own seq==1
+    record and its own .exe, so a positional pick returns an unrelated process's
+    executable, and resolve_module_base then rebases every pc in the trace by
+    that delta. None is the honest answer, and every caller handles it.
     """
     trace = _parse(SAMPLE_LOG)
     assert trace.main_module("nosuch.exe") is None
@@ -345,9 +344,9 @@ def test_main_module_never_resolves_to_the_tracers_own_dll():
     """DynamoRIO loads itself and the client into the target process.
 
     Both appear in the module table beside the sample's real modules, so a
-    truncated table holding no sample `.exe` previously resolved the sample's
-    own module to `drtrace.dll` -- observed on CAPE task 136 pid 6256, where
-    every pc was then scoped and rebased against the client's extent.
+    truncated table holding no sample `.exe` would otherwise resolve the
+    sample's own module to `drtrace.dll`, and every pc is then scoped and
+    rebased against the client's extent.
 
     The instrumentation is excluded as a candidate even when it is the only
     thing left, and even when its name is the one asked for.
@@ -386,8 +385,7 @@ def test_a_record_cut_mid_value_is_dropped_not_parsed_with_a_short_number(tmp_pa
 
     Goes through parse_drtrace_files rather than the line helper, because the
     guard lives in _bounded_lines and only the file path uses it -- which is
-    also the only path where truncation happens. Observed on
-    analyses/123/files/drtrace.8548.4732.log, which ends mid-record.
+    also the only path where truncation happens.
     """
     from clew.channels.cape.drtrace_parse import parse_drtrace_files
 
@@ -427,10 +425,11 @@ def test_a_truncated_comparison_operand_is_not_accepted_as_a_shorter_value(tmp_p
 
 
 def test_the_record_cap_does_not_discard_a_notice_it_has_reached():
-    """The cap check used to precede the comment dispatch, so once the budget
-    tripped every remaining `# capped` line was dropped -- the records that
-    tell a consumer the counts are lower bounds. They are few and are never
-    charged to the budget, so dropping them was strictly the wrong trade.
+    """A `# capped` notice is not charged to the record budget.
+
+    Those notices are what tell a consumer the counts are lower bounds, and they
+    are few, so the comment dispatch runs ahead of the cap check rather than
+    dropping every notice left once the budget trips.
 
     Notices past the break are still unread, since the loop stops rather than
     scanning on; `truncated` is what signals that.
@@ -449,9 +448,10 @@ def test_the_record_cap_does_not_discard_a_notice_it_has_reached():
 
 
 def test_a_budget_truncated_trace_says_so():
-    """Trace had no truncation flag, so a capped parse was indistinguishable
-    from a complete one: the counts read as facts and the CLI prints them as
-    totals. A sample picks its own thread count and record volume.
+    """A capped parse must be distinguishable from a complete one.
+
+    Without the flag the counts read as facts and the CLI prints them as totals,
+    and a sample picks its own thread count and record volume.
     """
     log = (
         "# drtrace v1 pid=1 tid=1\n"
@@ -464,7 +464,7 @@ def test_a_budget_truncated_trace_says_so():
 
 def test_the_budget_is_charged_in_lines_not_in_surviving_records():
     """A matched call pair costs two lines and yields one ApiCall, so deriving
-    the spend from the survivors undercounted it and let the real spend run to
+    the spend from the survivors undercounts it and lets the real spend reach
     about twice the declared bound on a call-heavy trace.
     """
     log = "# drtrace v1 pid=1 tid=1\n" + "".join(
@@ -478,16 +478,16 @@ def test_the_budget_is_charged_in_lines_not_in_surviving_records():
 
 
 def test_a_call_whose_return_never_arrived_does_not_swallow_the_next_one():
-    """The forwarder collapse matched any stack entry with no adjacency or
-    argument test, so a stale entry ate the next genuine call.
+    """A call with no R record must not absorb the next call at its site.
 
     The client writes an R record only when wrapcxt is non-NULL, and it is
     NULL while drwrap unwinds an exception -- which a sample triggers at will
     by handing a bad pointer to a wrapped API. Truncation and the timeout-kill
-    do the same at the tail. The next R then popped the stale entry, so the
-    first call was reported as having returned while carrying the SECOND
-    call's return value and out-parameters, and every later call at that
-    (api, site) on the thread was swallowed too.
+    do the same at the tail. Matching an R against any stack entry, with no
+    adjacency or argument test, pops the stale one, so the first call is
+    reported as having returned while carrying the SECOND call's return value
+    and out-parameters, and every later call at that (api, site) on the thread
+    is swallowed too.
     """
     log = (
         "# drtrace v1 pid=1 tid=7\n"
@@ -535,12 +535,12 @@ def test_a_module_record_with_an_implausible_extent_is_rejected():
     The tracer writes to a fixed path in the guest and the sample shares the
     process, so a planted or stale file in that directory reaches the parser
     like any other. A record claiming base=0x10000000 end=0xffffffff sorts
-    first on a low pid, carries seq=1, and was accepted -- so main_module
-    resolved to it and resolve_module_base handed its base to every pc in the
-    trace as the rebase delta.
+    first on a low pid and carries seq=1, so main_module resolves to it and
+    resolve_module_base hands its base to every pc in the trace as the rebase
+    delta.
 
-    Real extents measured over 2,101 records from tasks 119, 130 and 136 run
-    from 24 KiB to 6.1 MiB, so the 512 MiB bound refuses nothing real.
+    Real extents run from 24 KiB to 6.1 MiB over 2,101 observed records, so the
+    512 MiB bound refuses nothing real.
     """
     log = (
         "# drtrace v1 pid=0 modules\n"
@@ -567,8 +567,8 @@ def test_an_inverted_module_extent_is_rejected():
 
 
 def test_a_line_that_fails_its_regex_is_counted_not_silently_dropped():
-    """The number of records that failed to parse was unrecoverable from the
-    result, so a format drift read as a quiet sample."""
+    """The count of records that failed to parse must be recoverable from the
+    result, or a format drift reads as a quiet sample."""
     log = (
         "# drtrace v1 pid=1 tid=1\n"
         "C seq=1 T1 api=GetTickCount site=0x00401000 a0=0x0\n"

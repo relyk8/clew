@@ -1,7 +1,7 @@
 """Channel 2 — Binary Ninja.
 
 Call-site enumeration (`callsites`) and the MLIL-SSA dataflow
-bridge, `dataflow`) form one channel and live together here. Both re-exported so
+bridge (`dataflow`) form one channel and live together here. Both re-exported so
 callers can `from clew.channels.binaryninja import enumerate_with_view,
 bridge_with_view`. Imports are pure (heavy `binaryninja` is imported lazily
 inside the functions, never at module load), so importing this package pulls no

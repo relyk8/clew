@@ -56,8 +56,34 @@ BANNED = [
         "finding IDs from a private audit document that no reader can consult",
     ),
     (
+        "private finding and oracle identifiers",
+        # A letter-and-digit tag opening a comment (`# D4:`, `# M2:`) and an
+        # oracle record number (`record #2`). Both name an artefact outside this
+        # repository.
+        #
+        # A bare parenthesised `(#15)` is deliberately NOT matched. It cannot be
+        # told from a legitimate external reference by shape alone: cmplog.c
+        # cites DynamoRIO opcode numbers that way, as `(dr_ir_opcodes_x86.h #14)`
+        # and `(#60)`. A guard that fires on correct content gets deleted rather
+        # than narrowed, so this one stays narrow.
+        r"#\s*[A-Z][0-9]{1,2}:" r"|(?i:record)[ -]*#[0-9]",
+        "they point at a private audit, tracker or oracle sheet a reader cannot open",
+    ),
+    (
+        "day-one and milestone framing",
+        r"(?i)" + "day-one" + r"\s+(?:grading\s+)?target",
+        "a project milestone, not a property of the code, and it outlives the day",
+    ),
+    (
         "internal work-breakdown vocabulary",
-        r"\b" + "Unit" + r" [0-9]\b",
+        # Any separator or none, either case, and inside an identifier. A
+        # space-and-word-boundary pattern matches `Unit 3` while `Unit-3` and
+        # `test_unit3_stub` walk past it, which is the evasion this file exists
+        # to stop. The lookbehind is for a letter rather than a word boundary,
+        # because the `_` in a snake_case name is itself a word character. The
+        # trailing digit check keeps external names like Unit 42, the threat
+        # research team cited in capa rule references, out of it.
+        r"(?i)(?<![a-z])" + "unit" + r"[ _-]?[0-9](?![0-9])",
         "the public docs define Channels 0-3; Units were never defined anywhere public",
     ),
     (

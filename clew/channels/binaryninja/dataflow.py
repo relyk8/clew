@@ -5,7 +5,7 @@ This is the *bridge* that joins the two halves clew already has:
     Channel 1 (FLOSS)            -> string *values*, but not where used
     Channel 2 (call sites)       -> API *call sites*, but not the values
 
-For every call site enumeration found, the bridge traces the arguments of
+For every enumerated call site, the bridge traces the arguments of
 that call backward through Binary Ninja's Medium-Level IL in SSA form to
 whatever flows into them. When an argument resolves to a string constant
 (static, or an obfuscated stack/tight/decoded string FLOSS recovered), the
@@ -14,7 +14,7 @@ to the call-site stub -- turning `evidence.channels == ["bn_xref"]` into
 `["bn_xref", "floss"]` and producing a candidate with a value on it.
 
 Scope (v1) -- what the bridge DOES:
-    * locate the MLIL-SSA call at each Unit-3 call_site_va
+    * locate the MLIL-SSA call at each enumerated call_site_va
     * for each parameter, walk the def-use chain (through phi nodes) to a
       source, recording every instruction VA on the path
     * recover static string constants directly from the BinaryView
@@ -36,7 +36,7 @@ earlier scoping flagged):
       and derivation_status -- those belong to the downstream derivation stage.
       The bridge emits `represents == "unknown"` and no evasion_tier.
     * `hashed` API-name resolution -- a v2 item, as for enumeration. The bridge
-      only ever consumes the schema-emittable call sites enumeration produced.
+      only ever consumes the schema-emittable call sites.
     * deep inter-procedural tracing. A value flowing in from a *caller*
       (parameter of the containing function) or out of another API's return
       is reported as *unresolved* -- evidence that this call needs Channel 3,
@@ -48,8 +48,8 @@ enriched candidate dicts (parameter_index + candidate_values + evidence
 dataflow fields filled) that are one derivation pass short of a schema
 `Candidate`; they are the clean input to that pass.
 
-Orchestration note: bridging needs the *same* analysed BinaryView enumeration
-used. The orchestrator should open the view once, enumerate call sites,
+Orchestration note: bridging needs the *same* analysed BinaryView the
+enumeration used. The orchestrator should open the view once, enumerate call sites,
 then call `bridge_with_view(bv, call_sites, floss_index)` to avoid a second
 `update_analysis_and_wait`. `run_bn_dataflow()` is the standalone path that
 re-opens the sample (offline tests use `load_dataflow_results` and never
@@ -336,7 +336,7 @@ class BridgedCallSite:
     api_name: str
     call_site_va: int
     function_va: int
-    api_resolution: str  # carried through from the Unit-3 CallSite
+    api_resolution: str  # carried through from the enumerated CallSite
     parameter_index: int  # >= 0; the argument that was traced
     value: object  # str | int | bool | None (the recovered value)
     string_source: Optional[str]  # StringSource enum, or None for non-strings
@@ -564,8 +564,8 @@ def run_bn_dataflow(
     """Standalone path: re-open `sample` in headless BN and bridge every
     schema-emittable call site in `call_sites`.
 
-    Prefer `bridge_with_view` from the orchestrator, which reuses the view
-    enumeration already analysed instead of paying `update_analysis_and_wait`
+    Prefer `bridge_with_view` from the orchestrator, which reuses the
+    already-analysed view from enumeration instead of paying `update_analysis_and_wait`
     twice. Imports binaryninja lazily so offline tests never need it.
     """
     try:

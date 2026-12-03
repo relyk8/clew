@@ -64,9 +64,9 @@ class CandidateGrade:
 
         The last clause matters because an info verdict is not agreement. With
         only "not in the oracle record" verdicts, nothing disagreed for the
-        reason that nothing was checked, and a vacuous oracle record would
-        score a pass -- the same way `None == None` used to pass a field. A
-        populated record is unaffected, since its fields produce True or False.
+        reason that nothing was checked, so without it a vacuous oracle record
+        scores a pass. A populated record is unaffected, since its fields
+        produce True or False.
         """
         if not self.matched:
             return False
@@ -90,11 +90,12 @@ def _va_int(s):
 def _field_ok(expected, actual, *, as_va: bool = False) -> bool | None:
     """Verdict for one field, where absence is not agreement.
 
-    Four cases, because `None == None` being True inflated the grade: a
-    candidate pair carrying no `call_site_va`, `function_va` or
-    `api_resolution` on either side scored all three as PASS and the candidate
-    as passed. `_va_int` returns None for unparseable input as well as absent,
-    so `"garbage"` against `"garbage"` passed too.
+    Four cases rather than a bare `expected == actual`, because `None == None`
+    is True and would inflate the grade: a candidate pair carrying no
+    `call_site_va`, `function_va` or `api_resolution` on either side would score
+    all three as PASS and the candidate as passed. `_va_int` returns None for
+    unparseable input as well as for absent, so `"garbage"` against `"garbage"`
+    would pass too.
 
     - both present: compare them.
     - expected present, actual absent: the bridge did not produce what the
@@ -103,10 +104,9 @@ def _field_ok(expected, actual, *, as_va: bool = False) -> bool | None:
       so extra data is not a failure. Reported as info.
     - neither present: nothing to check. Info.
 
-    None is the file's existing "info" verdict, which `marker` renders and
-    `CandidateGrade.passed` already ignores -- the same mechanism return-value
-    fields use. `evidence.dataflow_path` below already required presence, which
-    is why this reads as an oversight rather than a decision.
+    None is the file's "info" verdict, which `marker` renders and
+    `CandidateGrade.passed` ignores -- the same mechanism return-value fields
+    use. `evidence.dataflow_path` below requires presence for the same reason.
     """
     if expected is None:
         return None

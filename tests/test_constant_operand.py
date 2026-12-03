@@ -3,7 +3,7 @@
 `constant_operand()` attributes which of a comparison's two rendered
 operands is the constant the check tests against, using the call's own
 observed output to tell the output operand from the detection criterion.
-Each test below mirrors one rule of the attribution card.
+Each test below pins one rule of the attribution order.
 """
 
 from __future__ import annotations

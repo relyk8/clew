@@ -113,8 +113,8 @@ def test_record_cap_truncates(monkeypatch):
 
 
 def test_max_records_zero_is_unlimited(monkeypatch):
-    # `--max-cmp-records 0` means the analyst wants everything: no cap, even past
-    # the default MAX_RECORDS ceiling (#15 / analyst control).
+    # `--max-cmp-records 0` means the analyst wants everything, so there is no
+    # cap, even past the default MAX_RECORDS ceiling.
     import clew.channels.cape.cmplog_parse as cp
 
     monkeypatch.setattr(cp, "MAX_RECORDS", 3)

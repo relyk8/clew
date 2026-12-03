@@ -128,16 +128,15 @@ def _render_operand(record: CmpRecord, index: int) -> str | None:
 def _unrendered_operand(record: CmpRecord) -> bool:
     """True if either of the two rendered operands came out as None.
 
-    Tracks what was actually rendered rather than one operand kind. The previous
-    version only penalised `kind == "mem"`, but `_render_operand` returns None
-    for any operand whose value is None and for an absent index, and the client
-    emits `src%d=other` for pc-relative, far and SIMD operands, which parse to
-    `Operand(kind="other", value=None)`. Those carried full readability, so an
-    entry with a missing operand could outrank a complete observation and then
-    become `comparison_candidates[0]`, which is the entry consumers read -- and
-    `constant_operand` returns None when either operand is None, so the retarget
-    was silently never filled even though a lower-ranked entry would have
-    produced it.
+    Tracks what was actually rendered rather than one operand kind.
+    `_render_operand` returns None for any operand whose value is None and for
+    an absent index, and the client emits `src%d=other` for pc-relative, far and
+    SIMD operands, which parse to `Operand(kind="other", value=None)`. Penalising
+    only `kind == "mem"` leaves those at full readability, which lets an entry
+    with a missing operand outrank a complete observation and become
+    `comparison_candidates[0]`, the entry consumers read. `constant_operand`
+    returns None when either operand is None, so the retarget then goes unfilled
+    even though a lower-ranked entry would have produced it.
     """
     return _render_operand(record, 0) is None or _render_operand(record, 1) is None
 
@@ -163,13 +162,13 @@ def _comparison_entry(
         "confidence": _clamp(confidence),
         "source_channels": list(_SOURCE_CHANNELS),
         "binding": binding,
-        # Carried, not discarded. It was computed by the dedup and then dropped,
-        # so the one recorded signal separating a 55,808-iteration loop from a
-        # single flag check never reached the ranking or the record, and a
-        # consumer could not re-derive it. It is also the tie-break: confidence
-        # is a function of (distance, band, readability) only, so two entries at
-        # the same pc with different operands score identically and a stable sort
-        # then resolved them by whichever the log happened to list first.
+        # The dedup computes this, and it is carried rather than dropped: it is
+        # the one recorded signal separating a 55,808-iteration loop from a
+        # single flag check, and a consumer cannot re-derive it. It is also the
+        # tie-break, because confidence is a function of (distance, band,
+        # readability) only, so two entries at the same pc with different
+        # operands score identically and a stable sort would otherwise resolve
+        # them by whichever the log happened to list first.
         "hit_count": hit_count,
     }
 
@@ -227,8 +226,8 @@ def match_call_site(retaddr: int, call_site_vas) -> int | None:
 
     The nearest call site below `retaddr` that sits within one call instruction
     of it. Returns None when nothing is close enough, which is the honest answer
-    for a call site static enumeration never found -- exactly the case that becomes a
-    new runtime candidate.
+    for a call site the static pass never found -- exactly the case that becomes
+    a new runtime candidate.
     """
     best = None
     for csva in call_site_vas:
@@ -253,16 +252,15 @@ def resolve_module_base(
     """Runtime load base to rebase PCs against, or None to leave them alone.
 
     An explicit `--module-base` always wins: it is the analyst's override. Failing
-    that, the module table the client now logs answers the question directly,
-    which is what retires the old ASLR-off assumption -- previously the base had
-    to be worked out by hand and passed in, and getting it wrong produced an
+    that, the module table the client logs answers the question directly. Working
+    the base out by hand instead invites getting it wrong, which produces an
     empty correlation indistinguishable from a sample that defeated
     instrumentation.
 
     None has three causes and they are not equally benign, so the two that are
     not "no module table" are logged rather than passed over silently. A legacy
     cmplog log has no table at all, and PCs passing through unrebased is correct
-    there, which is what the proven task-11 autoit3 run did. A table that exists
+    there. A table that exists
     but does not resolve to the sample means either the submitted name is absent
     from it or several processes' tables merged and the choice is ambiguous; PCs
     then pass through unrebased too, but on an assumption nobody checked, and the
@@ -337,15 +335,12 @@ def correlate_record(
             # in dist): narrow -> (0.5, 1.0], wide -> [0, 0.5). Nothing is dropped;
             # every comparison is still emitted, just ranked.
             #
-            # The readability penalty is applied INSIDE the band rather than to
-            # the product, so it cannot carry an entry across a band boundary.
-            # Multiplied on the outside it did: a narrow hit's floor fell to
-            # 0.5 * 0.7 while a readable wide hit reached just under 0.5, so from
-            # narrow distance 147 upward a guess from the wide band outranked a
-            # near hit and supplied the candidate's operator and operands. That
-            # inverted the invariant this comment states and the regression test
-            # above it names, having been fixed once in the proximity term and
-            # reintroduced through a second factor.
+            # The readability penalty applies INSIDE the band rather than to the
+            # product, so it cannot carry an entry across a band boundary. On the
+            # outside it can: a narrow hit's floor drops to 0.5 * 0.7 while a
+            # readable wide hit reaches just under 0.5, so from narrow distance
+            # 147 upward a guess from the wide band outranks a near hit and
+            # supplies the candidate's operator and operands.
             readability = 0.7 if _unrendered_operand(r) else 1.0
             if wide:
                 proximity = 0.5 * (1 - (dist - NARROW) / (WIDE - NARROW)) * readability
@@ -539,7 +534,7 @@ def merge_observed_calls(
 
     # A traced call's site is wherever the caller was, which is not always the
     # sample: a system DLL calling a wrapped API on the sample's behalf reports a
-    # site inside that DLL (autoit3 task 19: KERNELBASE calling
+    # site inside that DLL (KERNELBASE calling
     # NtQueryInformationProcess in ntdll). Such a site is real, but it cannot
     # become a candidate -- the consumer cannot act on an address in a Microsoft
     # DLL that relocates every boot, and the sample did not write that call.
@@ -578,13 +573,13 @@ def merge_observed_calls(
                 # site was enumerated and wrong when it was not: a direct
                 # `E8 rel32` at X followed by an indirect `call eax` at X+5
                 # returns to X+7, exactly MAX_CALL_INSTR_LEN from X, so the
-                # indirect call's observation landed on the direct call's
+                # indirect call's observation lands on the direct call's
                 # candidate. That is the dynamic-resolution idiom, and the
                 # indirect target is precisely what static enumeration misses.
-                # Without this check a GetUserNameW return of 1 was recorded as
+                # Without this check a GetUserNameW return of 1 is recorded as
                 # IsDebuggerPresent's observed return at confidence 0.95, which
-                # fabricates the exact evidence this tool exists to find, and
-                # stamped `drio` into evidence.channels to vouch for it.
+                # fabricates the exact evidence this tool exists to find and
+                # stamps `drio` into evidence.channels to vouch for it.
                 #
                 # Equality is safe here: both sides spell the API the same way,
                 # since the client's table is generated from clew.tiers and the
@@ -680,33 +675,27 @@ def correlate_trace(
 # that call produced, measured in the client's sequence numbers rather than in
 # surviving records.
 #
-# This was a count of 32 records, which silently measured the wrong thing once
-# the client began bounding its output: dropping records let a fixed count reach
-# further in program time, so suppression fabricated bindings -- 6,769 of them
-# even at the tightest bound. Sequence distance is invariant under suppression
-# because the client consumes a number whether or not it writes the record, so a
-# dropped observation leaves a numbered gap.
+# The unit matters more than the number. A count of surviving records measures
+# the wrong thing once the client bounds its output, because dropping records
+# lets a fixed count reach further in program time and suppression then
+# fabricates bindings. Sequence distance is invariant under suppression: the
+# client consumes a number whether or not it writes the record, so a dropped
+# observation leaves a numbered gap.
 #
-# 256 preserves the old REACH and widens the admitted SET, and those are two
-# different things that an earlier version of this comment conflated. Measured
-# over 145 thread-files from CAPE tasks 119, 121, 130, 133, 135 and 139, the
-# distance from a return to its Nth following comparison on the same thread was
-# a median of 15 and p90 of 81 at N=1, rising to a median of 62 and p90 of 207
-# at N=32 -- so 256 reaches about as far in program order as the old 32-record
-# rule typically did. But comparisons are dense (the gap between consecutive
-# ones on a thread is a median of 1), so 256 seq admits up to 256 records where
-# the old rule stopped at 32. Measured end to end on the al-khaser trace, task
-# 84: one call site went from 32 records admitted to 153, and from 20 bound
-# comparisons to 68.
+# Reach and admitted set are two different things. Measured across 145
+# thread-files, the distance from a return to its Nth following comparison on
+# the same thread is a median of 15 and p90 of 81 at N=1, rising to a median of
+# 62 and p90 of 207 at N=32, so 256 seq reaches about as far in program order as
+# a 32-record rule typically does. Comparisons are dense (the gap between
+# consecutive ones on a thread is a median of 1), so the same 256 admits up to
+# 256 records rather than 32.
 #
-# That widening is deliberate and defensible, because every record it admits
-# satisfies the claim this binding makes -- it executed after that return, on
-# that thread, before any other traced call, which the `limit` bound enforces
-# independently. The old cap of 32 was arbitrary with respect to that claim.
-# What to watch is that a temporal binding outranks every proximity guess, so a
-# wider window promotes more comparisons into the strongest evidence class;
-# `nearness` decays across the band to keep the far ones ranked below the near
-# ones.
+# Every record admitted satisfies the claim this binding makes -- it executed
+# after that return, on that thread, before any other traced call, which the
+# `limit` bound enforces independently. What to watch is that a temporal binding
+# outranks every proximity guess, so a wider window promotes more comparisons
+# into the strongest evidence class; `nearness` decays across the band to keep
+# the far ones ranked below the near ones.
 TEMPORAL_SEQ_SPAN = 256
 
 # A temporally-bound comparison starts here, above every proximity confidence
@@ -716,16 +705,15 @@ TEMPORAL_SEQ_SPAN = 256
 TEMPORAL_BASE_CONFIDENCE = 0.9
 
 # The floor of the temporal band, just above every proximity confidence, which
-# tops out at BASE_CONFIDENCE. The module docstring and the comment above say a
-# temporal binding outranks proximity, and the arithmetic did not hold it: at
-# `0.9 * (1 - d/256)` a binding fell below 0.6 past a sequence distance of 85,
-# one third of the span, so a genuine ordering observation lost to an address
+# tops out at BASE_CONFIDENCE. The decay has to be mapped into
+# [TEMPORAL_FLOOR, TEMPORAL_BASE_CONFIDENCE] rather than scaled from zero: a
+# bare `0.9 * (1 - d/256)` falls below 0.6 past a sequence distance of 85, one
+# third of the span, so a genuine ordering observation would lose to an address
 # that merely fell inside a guessed window. The measured distance from a return
 # to its 32nd following comparison is a median of 62 and a p90 of 207, so a
-# large share of real bindings sat in the losing region. Mapping the decay into
-# [TEMPORAL_FLOOR, TEMPORAL_BASE_CONFIDENCE] makes the stated ordering true by
-# construction while keeping nearness and readability as the ranking WITHIN the
-# band, which is all they were ever meant to do.
+# large share of real bindings sit in that region. Mapped into the band, the
+# stated ordering holds by construction and nearness and readability rank only
+# WITHIN the band.
 TEMPORAL_FLOOR = BASE_CONFIDENCE + 0.01
 
 
@@ -733,12 +721,12 @@ def _thread_timeline(trace) -> dict[tuple, list]:
     """Per-thread comparisons ordered by the client's global sequence number.
 
     Keyed on `(pid, tid)`, not on `tid` alone. Windows recycles a thread id once
-    the thread exits and that happens within one analysis: task 130 has six tids
-    each used by two processes, with overlapping `seq` ranges because `seq`
-    restarts at 1 per process. Keyed on `tid` alone, two processes' records
-    merged into one timeline and the temporal pass bound comparisons from one
-    process to a call in another -- ranked ABOVE proximity, because the binding
-    claims to be observed rather than guessed.
+    the thread exits, and that happens within one analysis: a single run can
+    hold several tids each used by two processes, with overlapping `seq` ranges
+    because `seq` restarts at 1 per process. Keyed on `tid` alone, two
+    processes' records merge into one timeline and the temporal pass binds
+    comparisons from one process to a call in another -- ranked ABOVE proximity,
+    because the binding claims to be observed rather than guessed.
 
     Comparisons with no seq (a legacy cmplog log) are excluded: without ordering
     there is nothing to bind temporally, and the proximity join already covers
@@ -885,10 +873,10 @@ def merge_temporal_comparisons(
         comparisons = candidate.setdefault("comparison_candidates", [])
         # Every entry per key, not one. The key omits the pc, so two different
         # comparison instructions sharing an operator and operand values land on
-        # it, and a dict kept only the last -- so the upgrade reached one of them
-        # while the other stayed "proximity" though it was indistinguishable in
-        # every emitted field. A consumer counting corroborating observations
-        # then double-counted one observation at two confidences.
+        # it, and keeping only the last would upgrade one while the other stays
+        # "proximity" though it is indistinguishable in every emitted field. A
+        # consumer counting corroborating observations would then double-count
+        # one observation at two confidences.
         existing: dict[tuple, list[dict]] = {}
         for c in comparisons:
             existing.setdefault(

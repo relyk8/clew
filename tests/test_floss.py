@@ -25,9 +25,10 @@ from clew.channels.floss import (
     run_floss,
 )
 
-# The 12 DLL fingerprints in al-khaser's loaded_dlls candidate (record #2).
-# capa's `reference anti-VM strings` rule covers 8 and misses 4; FLOSS must
-# recover all 12 — that gap is Channel 1's reason to exist.
+# The 12 DLL fingerprints in al-khaser's loaded_dlls candidate, as recorded in
+# the 1fe91674eb8d_02 oracle. capa's `reference anti-VM strings` rule covers 8
+# and misses 4, and FLOSS must recover all 12. That gap is Channel 1's reason
+# to exist.
 #
 # The full set of 12 is loaded from the record's candidate_values so it has a
 # single source of truth -- do not copy those values here.
@@ -84,8 +85,8 @@ def test_load_and_adapt_static_strings(floss_fixture):
 
 
 def test_adapter_drops_language_strings(floss_fixture):
-    """language_strings / language_strings_missed are not surfaced (v2 #16);
-    every adapted string carries one of the four schema sources."""
+    """language_strings / language_strings_missed are not surfaced, and every
+    adapted string carries one of the four schema sources."""
     result = load_floss_results(floss_fixture)
     valid_sources = {"static", "stackstring", "tightstring", "decoded"}
     assert all(s.source in valid_sources for s in result.all_strings())
@@ -111,8 +112,8 @@ def test_flossstring_location_fields_by_source(floss_fixture):
 
 @integration
 def test_run_floss_extracts_all_twelve_dlls(fixtures_dir):
-    """Day-one grading target: FLOSS recovers all 12 record-#2 DLL
-    fingerprints, including the 4 capa misses."""
+    """FLOSS recovers all 12 loaded_dlls fingerprints, including the 4 capa
+    misses."""
     sample = fixtures_dir / "al-khaser_x86.exe"
     result = run_floss(sample)
     values = result.values()
@@ -122,8 +123,8 @@ def test_run_floss_extracts_all_twelve_dlls(fixtures_dir):
 
 @integration
 def test_run_floss_recovers_capa_gap(fixtures_dir):
-    """Sharp assertion of the channel's justification: the exact 4 DLLs
-    capa's anti-VM rule misses are present in FLOSS output."""
+    """The exact 4 DLLs capa's anti-VM rule misses are present in FLOSS output,
+    which is the channel's justification."""
     sample = fixtures_dir / "al-khaser_x86.exe"
     result = run_floss(sample)
     values = result.values()

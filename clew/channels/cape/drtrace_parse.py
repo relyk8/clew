@@ -440,16 +440,16 @@ def parse_drtrace_lines(lines: Iterable[str], max_records: int | None = None) ->
                 # first is still in flight on this thread, with no return
                 # between them, and two genuine calls cannot overlap that way.
                 #
-                # That premise needs the adjacency it names, and the test did
-                # not require it. A forwarder's second pre-callback fires
-                # immediately, so its record is the very next one; a genuine
-                # second call has at least the first call's own records between
-                # them. Matching any entry anywhere on the stack with no
-                # adjacency check meant a call whose R never arrived left a
-                # stale entry that swallowed the next genuine call at that
-                # (api, site) -- and the next R then popped the stale entry, so
-                # the first call was reported as having returned while carrying
-                # the SECOND call's return value and out-parameters. A missing R
+                # That premise needs the adjacency the test enforces. A
+                # forwarder's second pre-callback fires immediately, so its
+                # record is the very next one; a genuine second call has at
+                # least the first call's own records between them. Matching any
+                # entry anywhere on the stack without the adjacency check lets a
+                # call whose R never arrived leave a stale entry that swallows
+                # the next genuine call at that (api, site) -- and the next R
+                # then pops the stale entry, reporting the first call as
+                # returned while carrying the SECOND call's return value and
+                # out-parameters. A missing R
                 # is not hypothetical: the client writes it only when wrapcxt is
                 # non-NULL, and that is NULL while drwrap unwinds an exception,
                 # which a sample triggers at will by handing a bad pointer to a

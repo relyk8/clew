@@ -332,7 +332,7 @@ def test_partial_candidate_va_pattern_matches_schema():
         assert va.match(v)
 
 
-def test_unit3_stub_and_bridge_agree_on_keys():
+def test_callsite_stub_and_bridge_agree_on_keys():
     """The bridge's enriched candidate must be a superset-compatible shape of
     the enumeration stub for the fields they share, so the orchestrator can merge."""
     cs = BNCallSites(

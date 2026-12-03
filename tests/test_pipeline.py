@@ -6,7 +6,7 @@ the derivation fields are added -- confirming the pipeline emits exactly the
 intermediate shape the boundary calls for.
 
 Guarded: the capa/tiers glue imports `clew.channels.capa` + `clew.tiers`; it runs
-where those modules exist (the cluster) and skips otherwise. There is no live
+where those modules exist and skips otherwise. There is no live
 pipeline pytest -- `run_static_pipeline` needs capa rules/sigs paths and a BN
 license; drive it via the CLI (`python -m clew.pipeline ...`).
 """

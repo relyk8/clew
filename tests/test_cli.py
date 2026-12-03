@@ -92,7 +92,7 @@ def test_correlate_rejects_cape_url(monkeypatch):
 
 
 def test_records_computed_for_all_terminal_states(tmp_path):
-    # M2: RECORDS reflects any terminal task, not only 'reported'.
+    # RECORDS reflects any terminal task, not only 'reported'.
     class FakeClient:
         # Logs exist for every task whose analysis actually ran.
         def count_cmplog_lines(self, tid, root):
@@ -167,8 +167,8 @@ def test_humanize_age_iso_tz_and_future(monkeypatch):
 
 
 def test_run_enforce_timeout_threads_to_submit(monkeypatch, tmp_path):
-    # M3: `run` exposes --enforce-timeout/--no-enforce-timeout and threads it into
-    # submit (previously it was forced on with no override).
+    # `run` exposes --enforce-timeout/--no-enforce-timeout and threads the
+    # choice into submit.
     import clew.channels.cape.client as capeclient
 
     captured = {}
@@ -231,8 +231,7 @@ def test_floss_cache_stale_returns_2(monkeypatch):
 def test_bare_filenotfound_propagates(monkeypatch):
     # The whole point of SampleNotFoundError: a bare FileNotFoundError raised
     # deeper in the pipeline (e.g. the BN core channel) must NOT be mapped to
-    # exit 1 -- it must propagate as a core-channel abort. Guards the fix for the
-    # over-broad `except FileNotFoundError` this test file's HIGH finding flagged.
+    # exit 1 -- it must propagate as a core-channel abort.
     def boom(*a, **k):
         raise FileNotFoundError("BN loader/db failure")
 
@@ -1112,7 +1111,7 @@ def test_correlate_drtrace_dir_produces_runtime_candidates(tmp_path, capsys):
 
 
 def test_correlate_cmplog_dir_alias_still_accepted(tmp_path):
-    """--cmplog-dir is in usage.md, the journal, and muscle memory."""
+    """--cmplog-dir is documented in usage.md and in muscle memory."""
     _write_drtrace(tmp_path)
     out = tmp_path / "out.json"
     assert cli.main(

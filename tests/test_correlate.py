@@ -31,7 +31,7 @@ def _by_va(record):
 
 
 def test_warns_when_no_records_rebase_into_module(caplog):
-    # D4: many records parsed but none land in the static module range (a wrong or
+    # Many records parsed but none land in the static module range (a wrong or
     # missing --module-base) must warn, not fail silently to an empty result.
     import logging
 
@@ -280,7 +280,7 @@ def test_module_base_prefers_the_records_own_sample_name():
 
 def test_no_module_table_leaves_pcs_unrebased():
     """A legacy cmplog log has no module records. Passing PCs through unchanged
-    is right when the module loaded at its preferred base -- what task 11 did."""
+    is right when the module loaded at its preferred base."""
     from clew.channels.cape.correlate import resolve_module_base
 
     assert resolve_module_base(_trace([])) is None
@@ -858,7 +858,7 @@ def test_no_module_table_disables_scoping():
     assert produced
 
 
-# --- S17: clean-state return (retarget_to) from the bound comparison ---------
+# --- clean-state return (retarget_to) from the bound comparison -------------
 
 
 def _retval_record_with_value(value, csva="0x00401000"):

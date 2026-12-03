@@ -168,8 +168,8 @@ def test_no_hashed_resolution_in_v1(bn_fixture):
 
 
 def test_partial_candidates_are_callsite_stubs(bn_fixture):
-    """to_partial_candidates() emits bn_xref-only stubs with value/dataflow
-    fields left for later units."""
+    """to_partial_candidates() emits bn_xref-only stubs, with the value and
+    dataflow fields left for the dataflow bridge."""
     result = load_bn_results(bn_fixture)
     stubs = result.to_partial_candidates()
     assert stubs
@@ -181,9 +181,9 @@ def test_partial_candidates_are_callsite_stubs(bn_fixture):
 
 
 def test_no_import_thunk_rows(bn_fixture):
-    """Regression guard: import-thunk stubs (where the call site sits at the
-    exact start of its containing function) must be filtered out. Before the
-    thunk filter, 673/11205 al-khaser rows were these degenerate stubs."""
+    """Import-thunk stubs, where the call site sits at the exact start of its
+    containing function, must be filtered out. They are a large fraction of the
+    raw rows and carry no call site a consumer can act on."""
     result = load_bn_results(bn_fixture)
     degenerate = [cs for cs in result.call_sites if cs.call_site_va == cs.function_va]
     assert not degenerate, (
@@ -258,8 +258,8 @@ def test_va_hex_format(tmp_path):
 
 @integration
 def test_run_enumerates_isdebuggerpresent(fixtures_dir):
-    """Day-one grading target: real headless BN enumerates the hand-built
-    IsDebuggerPresent call site at the exact VA and function."""
+    """Real headless BN enumerates the hand-built IsDebuggerPresent call site
+    at the exact VA and function."""
     sample = fixtures_dir / "al-khaser_x86.exe"
     result = run_bn_callsites(sample)
     matches = [cs for cs in result.for_api(GT_API) if cs.call_site_va == GT_CALL_SITE_VA]

@@ -65,29 +65,34 @@ snapshot for every task, so anything installed outside it disappears.
 
 ## 2. Build the client
 
-`drtrace.dll` is the DynamoRIO client that feeds Channel 3. **It is not built
-from this repo.** It lives in the AriadneX repo at `drclient/`, and its
-`BUILD_RECIPE.md` there covers the toolchain, the dev kit and the 32-bit build,
-along with a MinGW syntax check worth running on Linux before booting the build
-machine -- MinGW supplies `windows.h`, which is why that check works where a
-plain gcc attempt dies in the DynamoRIO headers.
+Channel 3 needs a DynamoRIO client in the guest. Two exist, and only one of
+them has its source here.
 
-This repo carried its own copy of the client until 2026-12-03. It had diverged
-by 552 lines and 136 API names, each repo generating its own `api_table.h`, and
-it was removed rather than resynced: nothing here builds or imports it, since
-AriadneX depends on this repo as a Python library and the C source was never
-part of that. What remains under `cape_packages/` is the predecessor `cmplog`
-client, which has no copy elsewhere, and the analyzer packages for it.
+**`cmplog`, in this repository, is the buildable path.** `cape_packages/cmplog/`
+holds the client and its `BUILD_RECIPE.md`. It records comparison operands only,
+with no API observations, so a record it feeds carries comparisons bound by
+proximity and nothing bound by ordering. `clew correlate` reads its logs
+directly.
 
-No prebuilt DLL is distributed. An unsigned Windows DLL, downloaded from a
-release page, that gets injected into malware-analysis VMs is exactly the sort of
-artifact that should not be taken on trust. Build it yourself from the source in
-this repository.
+**`drtrace` is a superset and is distributed separately.** It records the API
+calls that produce the compared values as well as the comparisons, which is what
+the temporal binding and the observed-value candidates need. Its source is not
+in this repository, so building it requires obtaining it separately. Prefer it
+where it is available.
 
-`cape_packages/cmplog/` holds an earlier client that logged comparison operands
-only. It still builds and its logs still correlate, so an existing deployment
-keeps working, but it produces no API observations. `drtrace` is a superset;
-prefer it for a new install.
+No prebuilt DLL is distributed for either. An unsigned Windows DLL, downloaded
+from a release page, that gets injected into malware-analysis VMs is exactly the
+sort of artifact that should not be taken on trust, so build from source.
+
+The rest of this document uses `drtrace`'s names, because it is the client to
+prefer. For `cmplog`, substitute its own throughout: `cmplog.dll`,
+`exe_cmplog`, and `cmplog.*.log`.
+
+Both build only on Windows with MSVC: DynamoRIO's CMake config fails on any
+other compiler. A syntax check is worth running on Linux first, with
+`i686-w64-mingw32-gcc -fsyntax-only -DWINDOWS -DX86_32` against the DynamoRIO
+headers. MinGW supplies `windows.h`, which is why that check works where a plain
+gcc attempt dies inside those headers.
 
 ## 3. Place the client and the package
 
@@ -106,11 +111,13 @@ will run `drrun` against a client that is not there.
 **The CAPE package, on the CAPE host:**
 
 ```
-drclient/exe_drtrace.py  ->  /opt/CAPEv2/analyzer/windows/modules/packages/
+cape_packages/exe_cmplog.py  ->  /opt/CAPEv2/analyzer/windows/modules/packages/
 ```
 
-(from the AriadneX repo, alongside the client it launches. AriadneX's own runs
-use `drclient/exe_ariadnex.py` instead, which adds the move-file plumbing.)
+Each client needs its own analyzer package, which ships alongside it: the one
+above for `cmplog`, and `exe_drtrace.py` with the `drtrace` client. The package
+is what runs `drrun -c <client>.dll -logdir ... -- <sample>` and uploads the
+logs.
 
 That directory is owned by the CAPE user, so this needs the appropriate
 privileges. No CAPE restart is required: the analyzer payload is assembled per

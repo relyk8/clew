@@ -185,8 +185,6 @@ def _bounded_lines(fh, max_line_len: int = MAX_LINE_LEN, chunk_size: int = 65536
     # and an operand cut by one yields a different value at the same pc. A
     # sample controls how long it runs before CAPE's timeout-kill, and so where
     # the log stops. Dropping it loses exactly the one record that cannot be
-    # trusted. Observed on analyses/123/files/drtrace.8548.4732.log, which ends
-    # mid-record at 13,383,418 bytes.
     if buf:
         logger.debug("dropping a %d-char unterminated tail: truncated mid-record", len(buf))
 

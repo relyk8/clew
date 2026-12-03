@@ -3,7 +3,6 @@ Minimal CAPE REST client for Clew's Channel 3 (DynamoRIO comparison logging).
 Targets CAPEv2 apiv2 endpoints. Tested against the services-based layout
 (cape, cape-web, cape-processor, cape-rooter).
 
-Adapted from a prior project, originally written for RL-guided mutation submission.
 """
 
 from __future__ import annotations
@@ -261,8 +260,8 @@ class CapeClient:
             for kind in ("drtrace", "cmplog"):
                 # Module tables first. `sorted()` puts `<kind>.<pid>.modules.log`
                 # after every thread log for that pid ("m" sorts above digits),
-                # so the module table was the first thing a record cap dropped
-                # -- and losing it does not merely lose modules, it makes
+                # which makes the module table the first thing a record cap
+                # drops -- and losing it does not merely lose modules, it makes
                 # main_module unresolvable and PCs pass through unrebased. The
                 # table is a handful of lines per process and the thread logs
                 # run to hundreds of MB.

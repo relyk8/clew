@@ -3,8 +3,8 @@
 `branch_side_values()` maps one recorded comparison (operator + constant
 threshold) to the two concrete output values on each side of the branch:
 (fires, does_not_fire). It returns None for non-numeric operators and for
-thresholds where no informative pair exists. Each test below mirrors one
-row of the semantics table in the card.
+thresholds where no informative pair exists. Each test below pins one row of
+the operator semantics table.
 """
 
 from __future__ import annotations
