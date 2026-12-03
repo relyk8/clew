@@ -65,11 +65,19 @@ snapshot for every task, so anything installed outside it disappears.
 
 ## 2. Build the client
 
-`drtrace.dll` is Clew's DynamoRIO client. Build it per
-[`cape_packages/drtrace/BUILD_RECIPE.md`](../cape_packages/drtrace/BUILD_RECIPE.md),
-which covers the toolchain, the dev kit, and the 32-bit build. That recipe also
-describes a syntax check you can run on Linux before booting the build machine,
-which catches most mistakes without a build cycle.
+`drtrace.dll` is the DynamoRIO client that feeds Channel 3. **It is not built
+from this repo.** It lives in the AriadneX repo at `drclient/`, and its
+`BUILD_RECIPE.md` there covers the toolchain, the dev kit and the 32-bit build,
+along with a MinGW syntax check worth running on Linux before booting the build
+machine -- MinGW supplies `windows.h`, which is why that check works where a
+plain gcc attempt dies in the DynamoRIO headers.
+
+This repo carried its own copy of the client until 2026-12-03. It had diverged
+by 552 lines and 136 API names, each repo generating its own `api_table.h`, and
+it was removed rather than resynced: nothing here builds or imports it, since
+AriadneX depends on this repo as a Python library and the C source was never
+part of that. What remains under `cape_packages/` is the predecessor `cmplog`
+client, which has no copy elsewhere, and the analyzer packages for it.
 
 No prebuilt DLL is distributed. An unsigned Windows DLL, downloaded from a
 release page, that gets injected into malware-analysis VMs is exactly the sort of
@@ -98,8 +106,11 @@ will run `drrun` against a client that is not there.
 **The CAPE package, on the CAPE host:**
 
 ```
-cape_packages/exe_drtrace.py  ->  /opt/CAPEv2/analyzer/windows/modules/packages/
+drclient/exe_drtrace.py  ->  /opt/CAPEv2/analyzer/windows/modules/packages/
 ```
+
+(from the AriadneX repo, alongside the client it launches. AriadneX's own runs
+use `drclient/exe_ariadnex.py` instead, which adds the move-file plumbing.)
 
 That directory is owned by the CAPE user, so this needs the appropriate
 privileges. No CAPE restart is required: the analyzer payload is assembled per

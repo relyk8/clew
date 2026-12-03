@@ -1,10 +1,11 @@
 """Pure parser for the DynamoRIO `drtrace` client's logs.
 
 Channel 3's client emits four record types into per-thread text logs: module
-loads, API calls, API returns, and comparisons. The client that actually runs
-is `drclient/drtrace.c` in the AriadneX repo; the copy under
-`cape_packages/drtrace/` here has diverged from it and is not the format's
-authority (see the notice at the top of its README). This module does only the parse,
+loads, API calls, API returns, and comparisons. The client lives in the
+AriadneX repo at `drclient/`, which is where it is developed, built and
+deployed from, and `drclient/README.md` there holds the frozen v1 format. This
+repo carried a copy of it until 2026-12-03; it had diverged by 552 lines and
+136 API names and was removed rather than resynced. This module does only the parse,
 stdlib only, so its test runs offline with no network and no monkeypatch.
 
 The comparison record is identical to `cmplog`'s, so it is parsed by

@@ -1,7 +1,7 @@
 """Offline tests for the drtrace log parser.
 
 Fixtures are written inline rather than shipped as files: the format is frozen in
-`cape_packages/drtrace/README.md`, and a test that spells out the exact bytes it
+the AriadneX repo's `drclient/README.md`, and a test that spells out the bytes it
 expects is the clearer regression guard against drifting from it.
 """
 
