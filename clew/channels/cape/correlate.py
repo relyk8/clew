@@ -595,11 +595,22 @@ def correlate_trace(
     return record
 
 
-# How many comparisons after an API return are treated as checks on what that
-# call produced. The check on a return value is normally within a handful of
-# instructions; this is generous enough to survive a few intervening compares
-# without reaching into unrelated code.
-TEMPORAL_WINDOW = 32
+# How far after an API return a comparison is still treated as a check on what
+# that call produced, measured in the client's sequence numbers rather than in
+# surviving records.
+#
+# This was a count of 32 records, which silently measured the wrong thing once
+# the client began bounding its output: dropping records let a fixed count reach
+# further in program time, so suppression fabricated bindings -- 6,769 of them
+# even at the tightest bound. Sequence distance is invariant under suppression
+# because the client consumes a number whether or not it writes the record, so a
+# dropped observation leaves a numbered gap.
+#
+# 256 preserves the old reach. Measured over 145 thread-files from CAPE tasks
+# 119, 121, 130, 133, 135 and 139, the distance from a return to its Nth
+# following comparison on the same thread was a median of 15 and p90 of 81 at
+# N=1, rising to a median of 62 and p90 of 207 at N=32.
+TEMPORAL_SEQ_SPAN = 256
 
 # A temporally-bound comparison starts here, above every proximity confidence
 # (BASE_CONFIDENCE 0.6 scaled down by distance), because it rests on an ordering
@@ -719,9 +730,9 @@ def merge_temporal_comparisons(
                 continue
             if limit is not None and r.seq >= limit:
                 break
-            following.append(r)
-            if len(following) >= TEMPORAL_WINDOW:
+            if r.seq - call.return_seq > TEMPORAL_SEQ_SPAN:
                 break
+            following.append(r)
         if not following:
             continue
 
@@ -744,10 +755,13 @@ def merge_temporal_comparisons(
             (c["comparison_operator"], c["cmp_operand_a"], c["cmp_operand_b"]): c
             for c in comparisons
         }
-        for position, r in enumerate(following):
+        for r in following:
             # Decay with distance from the return: the first comparison after it
-            # is the likeliest consumer of the value.
-            nearness = 1.0 - (position / TEMPORAL_WINDOW)
+            # is the likeliest consumer of the value. Keyed on sequence distance
+            # rather than on position in this list, so confidence does not
+            # depend on how many of the intervening records survived the
+            # client's bound.
+            nearness = 1.0 - ((r.seq - call.return_seq) / TEMPORAL_SEQ_SPAN)
             readability = 0.7 if _has_unreadable_mem(r) else 1.0
             entry = _comparison_entry(
                 r, TEMPORAL_BASE_CONFIDENCE * nearness * readability, "temporal"

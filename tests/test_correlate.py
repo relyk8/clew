@@ -692,17 +692,60 @@ def test_nearer_comparisons_outrank_later_ones():
     assert ops == ["0xaa", "0xbb", "0xcc"]
 
 
-def test_window_is_bounded():
-    from clew.channels.cape.correlate import TEMPORAL_WINDOW, merge_temporal_comparisons
+def test_window_is_bounded_by_sequence_distance():
+    from clew.channels.cape.correlate import TEMPORAL_SEQ_SPAN, merge_temporal_comparisons
     from clew.channels.cape.drtrace_parse import Trace
 
     record = _retval_record()
+    ret = 10
+    # One comparison per sequence number, running well past the span.
     trace = Trace(
-        calls=[_call(api="GetTickCount", site=0x401005, seq=10, retval=0x1)],
-        comparisons=[_cmp_at(seq=12 + n, a=n) for n in range(TEMPORAL_WINDOW * 3)],
+        calls=[_call(api="GetTickCount", site=0x401005, seq=ret, retval=0x1)],
+        comparisons=[_cmp_at(seq=ret + 1 + n, a=n) for n in range(TEMPORAL_SEQ_SPAN * 2)],
     )
     merge_temporal_comparisons(record, trace)
-    assert len(record["candidates"][0]["comparison_candidates"]) == TEMPORAL_WINDOW
+    bound = record["candidates"][0]["comparison_candidates"]
+    # Everything within the span and nothing past it.
+    assert len(bound) == TEMPORAL_SEQ_SPAN
+
+
+def test_suppressed_records_do_not_extend_the_window():
+    """The regression guard for the defect that motivated sequence distance.
+
+    The client bounds its own output, so records go missing while the survivors
+    keep their original sequence numbers. Under the old rule the window was a
+    count of 32 surviving records, so a sparse stream reached further in program
+    time and bound comparisons a complete trace never would have -- fabricating
+    evidence rather than merely losing some.
+
+    Measured on the real corpus, that fabrication was 6,769 bindings even at the
+    tightest bound. Here: the sparse trace must bind a subset of what the dense
+    one binds, never anything extra.
+    """
+    from clew.channels.cape.correlate import merge_temporal_comparisons
+    from clew.channels.cape.drtrace_parse import Trace
+
+    ret = 10
+    span = 400  # deliberately wider than TEMPORAL_SEQ_SPAN
+    all_seqs = [ret + 1 + n for n in range(span)]
+    # The client kept every eighth observation and dropped the rest; the gaps in
+    # `seq` are exactly what records it did not write.
+    kept_seqs = all_seqs[::8]
+
+    def bind(seqs):
+        record = _retval_record()
+        trace = Trace(
+            calls=[_call(api="GetTickCount", site=0x401005, seq=ret, retval=0x1)],
+            comparisons=[_cmp_at(seq=sq, a=sq) for sq in seqs],
+        )
+        merge_temporal_comparisons(record, trace)
+        return {c["cmp_operand_a"] for c in record["candidates"][0]["comparison_candidates"]}
+
+    dense = bind(all_seqs)
+    sparse = bind(kept_seqs)
+
+    assert sparse, "the sparse trace should still bind something"
+    assert sparse <= dense, f"fabricated bindings: {sorted(sparse - dense)}"
 
 
 def test_a_proximity_guess_the_ordering_confirms_is_upgraded_not_duplicated():
