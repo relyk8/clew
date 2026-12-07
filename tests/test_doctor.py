@@ -313,3 +313,56 @@ def test_cape_storage_check_probes_a_task_directory(tmp_path):
         assert "files" in result.detail
     finally:
         os.chmod(files, 0o755)
+
+
+def test_cape_storage_check_survives_hostile_directory_names(tmp_path):
+    """A Unicode-digit directory name must not crash the sort.
+
+    `"²".isdigit()` is True while `int("²")` raises, so a directory
+    named with a superscript or a fraction gave a ValueError outside the
+    OSError guard.
+    """
+    from clew.doctor import check_cape_storage
+
+    (tmp_path / "²").mkdir()
+    (tmp_path / "½").mkdir()
+    assert check_cape_storage(str(tmp_path)).status in ("ok", "warn")
+
+
+def test_cape_storage_check_looks_past_a_task_without_files(tmp_path):
+    """CAPE creates the analysis directory before `files/`.
+
+    So a queued or failed newest task has none, and probing only the newest made
+    the check a no-op exactly when a task behind it was unreadable.
+    """
+    import os
+
+    from clew.doctor import WARN, check_cape_storage
+
+    (tmp_path / "100").mkdir()  # newest, no files/ yet
+    files = tmp_path / "42" / "files"
+    files.mkdir(parents=True)
+    os.chmod(files, 0o000)
+    try:
+        assert check_cape_storage(str(tmp_path)).status == WARN
+    finally:
+        os.chmod(files, 0o755)
+
+
+def test_cape_storage_check_does_not_traceback_on_a_locked_task(tmp_path):
+    """is_dir() inside a non-traversable parent raises.
+
+    That is the condition this check was extended to diagnose, so letting it
+    escape turned the diagnosis into a traceback.
+    """
+    import os
+
+    from clew.doctor import WARN, check_cape_storage
+
+    task = tmp_path / "50"
+    (task / "files").mkdir(parents=True)
+    os.chmod(task, 0o000)
+    try:
+        assert check_cape_storage(str(tmp_path)).status == WARN
+    finally:
+        os.chmod(task, 0o755)

@@ -17,6 +17,14 @@ import requests
 from clew.channels.cape.statuses import TERMINAL_STATUSES
 
 
+DASHBOARD_COUNT_CAP = 200_000
+"""Enough to answer "did anything come back" without parsing a 500 MB log.
+
+The RECORDS column distinguishes nothing from something, and a run past this
+many usable records is unambiguously something.
+"""
+
+
 class CapeError(RuntimeError):
     pass
 
@@ -270,6 +278,20 @@ class CapeClient:
                 f"--storage-root. For logs you already hold, use: "
                 f"clew correlate --log-dir <dir>"
             )
+        # Readability is checked here, not left to the glob below.
+        # `pathlib.Path.glob` swallows the underlying scandir error, so an
+        # unreadable directory returned no matches and raised nothing: the
+        # `except OSError` around it never fired, and a group-restricted
+        # `files/` -- which doctor itself calls the common case on a CAPE host
+        # -- still produced a zero-observation record at exit 0. That is the
+        # same defect as a wrong task id, by the more likely route.
+        if not os.access(files_dir, os.R_OK | os.X_OK):
+            raise CapeError(
+                f"cannot read Channel 3 logs under {files_dir}: not readable and "
+                f"traversable by this user. Grant read and execute on "
+                f"{files_dir.parent}, or copy the logs out and use: "
+                f"clew correlate --log-dir <dir>"
+            )
         try:
             for kind in ("drtrace", "cmplog"):
                 # Module tables first. `sorted()` puts `<kind>.<pid>.modules.log`
@@ -306,38 +328,38 @@ class CapeClient:
         so the column stays meaningful across the drtrace transition rather than
         reading zero for every new run.
 
-        Counts only lines opening with a record tag the parsers accept, and skips
-        the module table. Counting every non-comment line included the `M` lines
-        and lines the parser rejects as malformed, so a detonation where
-        DynamoRIO loaded and the sample died immediately showed a healthy count
-        -- the analyst read Channel 3 as successful and the correlation then
-        yielded nothing.
+        Counted by PARSING, not by inspecting line shape, because the column's
+        job is to predict what the correlation will find. Counting lines whose
+        first character is a record tag was still wrong in three ways a dead
+        detonation produces: `B` basic-block records, which no consumer reads,
+        oversized lines the parser drops at MAX_LINE_LEN, and arbitrary text that
+        happens to begin with C, R, B or T. Each showed a healthy count for a run
+        that yields nothing.
+
+        The cost is parsing rather than scanning, which is why the count is
+        capped: this feeds a dashboard, and an exact number past the cap would
+        not change what it tells an analyst.
         """
         try:
-            logs, _kind = self.fetch_trace_logs(task_id, storage_root)
+            logs, kind = self.fetch_trace_logs(task_id, storage_root)
         except CapeError:
             return None
-        total = 0
         try:
-            for log in logs:
-                # The module table is provenance, not observation; it is one
-                # handful of lines per process and always present on a run that
-                # started at all, so counting it cannot distinguish a working
-                # detonation from a dead one.
-                if "modules" in log.name:
-                    continue
-                with log.open("r", errors="replace") as f:
-                    for line in f:
-                        s = line.strip()
-                        if not s or s.startswith("#"):
-                            continue
-                        # `C`/`R` are drtrace API records, `T<tid>` a comparison
-                        # in either format, `B` a basic-block cover record.
-                        if s[0] in ("C", "R", "B", "T"):
-                            total += 1
+            if kind == "drtrace":
+                from clew.channels.cape.drtrace_parse import parse_drtrace_files
+
+                trace = parse_drtrace_files(logs, max_records=DASHBOARD_COUNT_CAP)
+                # Calls and comparisons only. Module records are provenance,
+                # present on any run that started at all, and blocks have no
+                # consumer, so neither distinguishes a working detonation from a
+                # dead one.
+                return len(trace.calls) + len(trace.comparisons)
+
+            from clew.channels.cape.cmplog_parse import parse_cmplog_files
+
+            return len(parse_cmplog_files(logs, max_records=DASHBOARD_COUNT_CAP))
         except (PermissionError, OSError):
             return None
-        return total
 
 
 # ---------- round-trip harness ----------

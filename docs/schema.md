@@ -227,6 +227,28 @@ Populated by Channel 3. When DynamoRIO observes a `cmp` or `test` instruction fo
 
 When both are populated, the relation `cmp_operand_a <comparison_operator> cmp_operand_b` should hold true at runtime. These two fields mirror the top-ranked entry, `comparison_candidates[0]`, and are kept for consumers that read a single comparison. The full ranked set of runtime comparisons lives in the candidate's `comparison_candidates` array.
 
+## Record-level Channel 3 fields
+
+### `channel3_truncated` (optional, boolean)
+
+Present and `true` when drtrace parsing stopped at the record cap
+(`--max-cmp-records`), so every comparison count in the record is a lower bound
+rather than a total. Absent means the whole trace was read.
+
+Absent also means the logs were `cmplog` rather than `drtrace`, whose parser
+reports truncation only on stderr: `parse_cmplog_files` returns a bare list, so
+a caller cannot distinguish a capped parse from a log that held exactly the cap
+many records, and claiming truncation there would be wrong on a complete trace.
+
+Cleared by a later complete correlation of the same record, so it describes the
+parse that produced the current counts rather than any earlier one.
+
+### `channel3_records_consumed` (optional, integer >= 0)
+
+Log lines charged against the cap, present when `channel3_truncated` is set.
+Charged in lines consumed rather than records kept, so it reflects the real
+spend: a suppressed record still costs its line.
+
 ## Enumerations summary
 
 For quick reference:

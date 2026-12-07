@@ -18,9 +18,11 @@ alias for `clew static <sample>`.
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import logging
 import os
+import stat
 import sys
 import time
 from datetime import datetime, timezone
@@ -631,13 +633,31 @@ def _runtime_weight(record) -> int:
     to a static candidate. Presence alone cannot order two correlated records,
     which is what `_would_regress` needs.
     """
+    # Defensive about shape throughout. The record on disk is attacker-adjacent
+    # (it carries sample-derived strings) and may simply be malformed, and this
+    # runs inside _would_regress whose only guard is around the json.loads. A
+    # `comparison_candidates: 3` raised TypeError out of _emit_record, past
+    # main()'s `except RecordRegression`, as a bare traceback -- where the
+    # boolean helper it replaced merely returned True.
+    def _count(value) -> int:
+        return len(value) if isinstance(value, (list, tuple, dict)) else 0
+
     total = 0
-    for candidate in record.get("candidates") or []:
-        total += len(candidate.get("comparison_candidates") or [])
+    candidates = record.get("candidates")
+    for candidate in candidates if isinstance(candidates, list) else []:
+        if not isinstance(candidate, dict):
+            continue
+        total += _count(candidate.get("comparison_candidates"))
         if candidate.get("api_resolution") == "runtime":
             total += 1
-        for value in candidate.get("candidate_values") or []:
-            if "drio" in (value.get("source_channels") or []):
+        values = candidate.get("candidate_values")
+        for value in values if isinstance(values, list) else []:
+            if not isinstance(value, dict):
+                continue
+            channels = value.get("source_channels")
+            # A list membership test, not a substring one: `"drio" in "drio"` is
+            # also True, so a string here scored as a real observation.
+            if isinstance(channels, (list, tuple)) and "drio" in channels:
                 total += 1
     return total
 
@@ -668,6 +688,78 @@ def _would_regress(record, path: Path) -> bool:
     return _runtime_weight(existing) > _runtime_weight(record)
 
 
+def _write_atomically(path: Path, text: str) -> None:
+    """Write `text` to `path` without ever leaving it truncated.
+
+    `write_text` opens "w", which destroys the previous content before the
+    multi-megabyte JSON is written, so a failure part-way -- ENOSPC on the
+    analysis host, where the hundreds-of-MB drtrace logs live -- lost the record
+    that was already there. `_would_regress` then read the remains as
+    unparseable and declined to protect them on the next run, compounding it.
+
+    Three details that a plain write-and-replace gets wrong:
+
+    A symlinked target is resolved first, so the link is updated through rather
+    than replaced by a regular file, which would leave the real store holding
+    stale content under a path that still looks right.
+
+    The existing mode is carried onto the replacement. os.replace installs a new
+    inode, so without this a record at 0o600 came back as whatever the umask
+    gives -- 0o664 here -- silently widening every record on a shared analysis
+    host holding malware-derived data.
+
+    The temporary name carries the pid. One shared `<path>.tmp` meant two runs on
+    the same sample fought over one file, and the loser died on an uncaught
+    FileNotFoundError out of os.replace; worse, the failure path unlinked a
+    temporary another process still owned.
+
+    A hard-linked target DOES lose its link, because os.replace rewrites the
+    directory entry. That is the accepted cost: writing in place would keep the
+    link and reintroduce the truncation this exists to prevent.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Resolve the link, not the whole path, so a non-existent target is fine.
+    target = Path(os.path.realpath(path)) if path.is_symlink() else path
+    mode = None
+    try:
+        mode = stat.S_IMODE(target.stat().st_mode)
+    except OSError:
+        pass  # no existing file, so nothing to preserve
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(text)
+    except OSError as exc:
+        # Only "this directory will not take a new entry", which is how a
+        # read-only parent holding a writable record presents. That configuration
+        # wrote fine before this function existed, so fall back to writing the
+        # file directly rather than refusing outright -- and say so, because the
+        # truncation guarantee is what is being given up.
+        #
+        # Narrowed by errno on purpose: ENOSPC and EDQUOT must NOT reach the
+        # fallback, since writing in place is precisely how a full disk truncates
+        # the record this function exists to protect. Those propagate with the
+        # old record still intact.
+        if exc.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+            tmp.unlink(missing_ok=True)
+            raise
+        logging.getLogger("clew.cli").warning(
+            "cannot create a temporary file beside %s (%s); writing in place, "
+            "so an interrupted write can truncate it",
+            target,
+            exc,
+        )
+        tmp.unlink(missing_ok=True)
+        target.write_text(text)
+        return
+    try:
+        if mode is not None:
+            os.chmod(tmp, mode)
+        os.replace(tmp, target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def _emit_record(record, output, summary: str, force: bool = False) -> None:
     # Resolve where a record-producing verb writes its output. The record is
     # MB-scale, so a bare stdout dump is a footgun: default to a durable file and
@@ -686,24 +778,7 @@ def _emit_record(record, output, summary: str, force: bool = False) -> None:
             f"{path} already holds more Channel 3 runtime data than this record. "
             f"Re-run with --force to overwrite it, or -o <path> to write elsewhere."
         )
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # Written to a temporary file and moved into place, so an interrupted write
-    # cannot leave a truncated record. `write_text` opens "w", which destroys the
-    # previous record before the multi-megabyte JSON is written: a failure
-    # part-way -- ENOSPC on the analysis host, where the multi-hundred-megabyte
-    # drtrace logs live -- lost the correlated record that was already there.
-    # `_would_regress` then read the remains as unparseable and declined to
-    # protect them on the next run, so the loss compounded silently.
-    #
-    # os.replace is atomic within a filesystem, and the temporary file sits
-    # beside the target to stay on the same one.
-    tmp = path.with_name(path.name + ".tmp")
-    try:
-        tmp.write_text(text)
-        os.replace(tmp, path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+    _write_atomically(path, text)
     logging.getLogger("clew.cli").info("wrote %s: %s", path, summary)
 
 
@@ -787,9 +862,18 @@ def _apply_correlation(record: dict, logs: list[Path], kind: str | None, args, l
         # correlation from a complete one: without the marker, a candidate with
         # no comparisons reads as a call the sample never checked rather than
         # one whose comparisons were past the cap.
+        # Set AND cleared. The record is loaded from disk and re-correlated, so
+        # leaving a stale marker in place meant a complete re-run -- the fix-up
+        # the parser's own warning invites -- kept asserting its counts were
+        # lower bounds when they were exact, with records_consumed frozen at the
+        # old cap. That inverts the defect this marker exists to close, in the
+        # direction that makes an analyst discard good data.
         if trace.truncated:
             enriched["channel3_truncated"] = True
             enriched["channel3_records_consumed"] = trace.records_consumed
+        else:
+            enriched.pop("channel3_truncated", None)
+            enriched.pop("channel3_records_consumed", None)
         return enriched
 
     from clew.channels.cape.cmplog_parse import parse_cmplog_files
@@ -1294,8 +1378,7 @@ def _cmd_run(args) -> int:
             f"overwrite it with the static record before detonating. Re-run with "
             f"--force to replace it, or -o <path> to write elsewhere."
         )
-    checkpoint.parent.mkdir(parents=True, exist_ok=True)
-    checkpoint.write_text(json.dumps(record, indent=2))
+    _write_atomically(checkpoint, json.dumps(record, indent=2))
     log.info("checkpointed static record to %s", checkpoint)
 
     # Stage 2/3 detonate: submit under cmplog + free mode and block for terminal.
@@ -1353,7 +1436,7 @@ def _cmd_run(args) -> int:
     if args.output == Path("-"):
         # Pipe mode: _emit_record only streamed to stdout, so refresh the
         # checkpoint rather than leaving a stale static-only record on disk.
-        checkpoint.write_text(json.dumps(enriched, indent=2))
+        _write_atomically(checkpoint, json.dumps(enriched, indent=2))
     log.info("done")
     return 0
 

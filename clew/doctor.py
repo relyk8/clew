@@ -261,6 +261,14 @@ def check_cape(base_url: str, *, timeout: int) -> Check:
     return Check("cape", OK, f"{base_url} reachable ({len(tasks)} task(s) visible)")
 
 
+MAX_TASK_PROBES = 5
+"""How many recent task directories to probe for readability.
+
+More than one because a queued or failed newest task has no files/ yet, and
+bounded because this runs on a storage root that may hold thousands.
+"""
+
+
 def check_cape_storage(storage_root: str) -> Check:
     path = Path(storage_root)
     if not path.is_dir():
@@ -284,9 +292,11 @@ def check_cape_storage(storage_root: str) -> Check:
     # per-analysis directories are commonly group-restricted, which is exactly
     # the Channel 3 prerequisite this check is positioned to catch before a
     # Binary Ninja seat has been checked out. Probe the newest numbered task.
+    # isdecimal, not isdigit: "\u00b2".isdigit() is True and int("\u00b2") raises,
+    # so a directory named with a superscript or a fraction crashed the sort.
     try:
         tasks = sorted(
-            (d for d in path.iterdir() if d.is_dir() and d.name.isdigit()),
+            (d for d in path.iterdir() if d.is_dir() and d.name.isdecimal()),
             key=lambda d: int(d.name),
             reverse=True,
         )
@@ -297,9 +307,31 @@ def check_cape_storage(storage_root: str) -> Check:
             f"{path} could not be listed: {exc}",
             fix=f"check permissions on {path}",
         )
-    for task in tasks[:1]:
+    # The newest task that actually HAS a files/ directory, not simply the
+    # newest. CAPE creates the analysis directory before files/, so a queued or
+    # failed newest task has none and probing only it made the check a no-op
+    # exactly when a task behind it was unreadable.
+    #
+    # Each probe is guarded: is_dir() on a path inside a non-traversable parent
+    # raises PermissionError, which is the condition this check was extended to
+    # diagnose, so letting it escape turned the diagnosis into a traceback.
+    for task in tasks[:MAX_TASK_PROBES]:
         files = task / "files"
-        if files.is_dir() and not os.access(files, os.R_OK | os.X_OK):
+        try:
+            if not files.is_dir():
+                continue
+            readable = os.access(files, os.R_OK | os.X_OK)
+        except OSError as exc:
+            return Check(
+                "cape storage",
+                WARN,
+                f"{path} is readable but {task} is not: {exc}",
+                fix=(
+                    f"`correlate --task` reads per-task logs; grant read and execute "
+                    f"on {task} (or copy the logs out and use `correlate --log-dir`)"
+                ),
+            )
+        if not readable:
             return Check(
                 "cape storage",
                 WARN,
@@ -309,6 +341,7 @@ def check_cape_storage(storage_root: str) -> Check:
                     f"{task} (or copy the logs out and use `correlate --log-dir`)"
                 ),
             )
+        return Check("cape storage", OK, str(path))
     return Check("cape storage", OK, str(path))
 
 

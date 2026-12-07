@@ -297,6 +297,16 @@ def _quiet_floss_logging(level=logging.ERROR):
             logging.getLogger(name).setLevel(lvl)
 
 
+class FlossExhausted(Exception):
+    """FLOSS exhausted host memory or recursion depth.
+
+    Not a FlossError, so the degradation guard does not swallow it: an empty
+    Channel 1 index caused by a dead interpreter is not the same fact as a
+    sample with no obfuscated strings, and the Binary Ninja stage should not run
+    on afterwards as though it were.
+    """
+
+
 class FlossCacheStale(Exception):
     """A FLOSS cache entry exists for this sample but its key disagrees with the
     current run (FLOSS version, min_length, sigs, or flags changed). Raised so a
@@ -418,10 +428,28 @@ def _floss_cache_key(sha, sigs_path) -> dict:
 
 
 def _key_diff(have: dict, want: dict) -> str:
+    """Name every key whose value moved, descending one level into a dict value.
+
+    Without the descent a nested value printed both whole dicts under one key,
+    so `emulator_versions` named vivisect and viv-utils whatever had actually
+    changed -- the opposite of the point, which is to tell the reader which
+    component invalidated their cache.
+    """
+
+    def entries(key, old, new):
+        if isinstance(old, dict) and isinstance(new, dict):
+            return [
+                f"{key}.{k}: cached={old.get(k)!r} current={new.get(k)!r}"
+                for k in sorted(set(old) | set(new))
+                if old.get(k) != new.get(k)
+            ]
+        return [f"{key}: cached={old!r} current={new!r}"]
+
     diffs = [
-        f"{k}: cached={have.get(k)!r} current={want.get(k)!r}"
+        line
         for k in sorted(set(have) | set(want))
         if have.get(k) != want.get(k)
+        for line in entries(k, have.get(k), want.get(k))
     ]
     return "; ".join(diffs) or "unknown difference"
 
@@ -555,8 +583,21 @@ def _run_floss_stage(
     try:
         with cm:
             result = floss.run_floss(sample, sigs_path=floss_sigs_path)
-    except floss.FlossError:
-        return FlossIndex.empty()  # FLOSS is enrichment; BN-only static strings
+    except floss.FlossError as e:
+        # Logged, for the reason the capa path above gives: a silent downgrade is
+        # indistinguishable in the record from a sample that genuinely had no
+        # obfuscated strings. That mattered more once the five previously
+        # unguarded FLOSS calls started arriving here instead of aborting the
+        # run, which made this the quietest failure in the pipeline rather than
+        # the loudest.
+        _log.warning("FLOSS: %s -- continuing with BN-only static strings", e)
+        return FlossIndex.empty()
+    except (MemoryError, RecursionError) as e:
+        # Not degraded. Vivisect emulating hostile code can exhaust the host,
+        # and continuing into the Binary Ninja stage on a dead interpreter
+        # produces a record whose Channel 1 emptiness means something entirely
+        # different from "no strings found".
+        raise FlossExhausted(f"FLOSS exhausted host resources: {type(e).__name__}") from e
 
     if use_cache:
         _floss_cache_write(result, sha, floss_sigs_path, cache_dir)

@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-import clew.cli as cli
+from clew import cli
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -435,7 +435,7 @@ def test_pipeline_has_no_rival_parser():
     # (the tautological `cli.main is cli.main` check this replaced guarded nothing).
     import inspect
 
-    import clew.pipeline as pipeline
+    from clew import pipeline
 
     assert not hasattr(pipeline, "build_parser")
     assert not hasattr(pipeline, "main")
@@ -1550,6 +1550,27 @@ def test_poll_ceiling_follows_the_requested_timeout():
     assert _poll_ceiling(SimpleNamespace(timeout=3600)) > 3600
 
 
+def test_poll_is_actually_given_the_ceiling(monkeypatch, tmp_path):
+    """The call sites must pass it, not just compute it.
+
+    Testing the helper alone left the behaviour change unpinned: deleting
+    `max_wait=_poll_ceiling(args)` from both call sites kept the suite green
+    while the reported defect regressed.
+    """
+    import inspect
+
+    from clew import cli
+
+    source = inspect.getsource(cli)
+    poll_calls = source.count("c.poll(")
+    ceiling_passes = source.count("max_wait=_poll_ceiling(args)")
+    assert poll_calls > 0
+    assert ceiling_passes == poll_calls, (
+        f"{poll_calls} poll call site(s) but {ceiling_passes} pass a ceiling; "
+        f"a site without one falls back to the 600s default"
+    )
+
+
 def test_capa_timeout_refuses_a_value_it_cannot_meet():
     """`--capa=0` must not record no_capa_signal for a capa that never ran.
 
@@ -1609,12 +1630,25 @@ def test_records_column_counts_usable_records_only(tmp_path):
         "# drtrace v2 pid=100 modules\n"
         + "".join(f"M seq={i} base=0x40{i}000 end=0x40{i}fff name=6162\n" for i in range(12))
     )
+    # Filler a dead detonation actually writes, including lines that open with a
+    # record tag, plus basic-block records which have no consumer. A
+    # first-character filter counts all of these.
     (files / "drtrace.100.7.log").write_text(
         "# drtrace v2 pid=100 tid=7\n"
-        + "garbage line\n" * 7
+        + "Could not attach to process\n" * 7
+        + "TIMEOUT waiting for client\n" * 3
+        + "Begin trace\n" * 2
+        + "".join(f"B seq={i} T7 pc=0x40{i:04x}\n" for i in range(20))
         + "C seq=1 T7 api=GetTickCount site=0x401000 a0=0x0\n"
     )
     client = CapeClient.__new__(CapeClient)
+    assert client.count_cmplog_lines(1, storage_root=tmp_path) == 1
+
+    # An oversized line is dropped by the parser, so it must not be counted.
+    (files / "drtrace.100.8.log").write_text(
+        "# drtrace v2 pid=100 tid=8\n"
+        + f"T8 pc=0x401000 cmp seq=9 src0=reg:eax=0x{'a' * 9000} src1=imm=0x1\n"
+    )
     assert client.count_cmplog_lines(1, storage_root=tmp_path) == 1
 
 
@@ -1624,11 +1658,193 @@ def test_requests_fallback_does_not_break_the_handler_it_protects():
     `except (CapeError, ())` raises TypeError even when CapeError is what was
     raised, so the fallback would have broken the branch it was written to
     preserve rather than simply not matching.
-    """
-    from clew.channels.cape.client import CapeError
-    from clew.cli import _NeverRaised
 
+    Drives `_requests_exc()` under a simulated ImportError rather than writing
+    its own except clause, so the test fails if the function's fallback is
+    changed back to a non-exception.
+    """
+    import builtins
+    from unittest import mock
+
+    from clew.channels.cape.client import CapeError
+    from clew.cli import _requests_exc
+
+    real_import = builtins.__import__
+
+    def no_requests(name, *args, **kwargs):
+        if name == "requests":
+            raise ImportError("simulated: requests not installed")
+        return real_import(name, *args, **kwargs)
+
+    with mock.patch.object(builtins, "__import__", no_requests):
+        fallback = _requests_exc()
+
+    # The handler the fallback protects must still work when it is in the tuple.
     try:
         raise CapeError("x")
-    except (CapeError, _NeverRaised) as exc:
+    except (CapeError, fallback) as exc:
         assert isinstance(exc, CapeError)
+
+
+def test_truncation_marker_clears_on_a_complete_reparse(tmp_path):
+    """A later uncapped run must not keep asserting its counts are lower bounds.
+
+    The record is loaded from disk and re-correlated, so a marker that is only
+    ever set carried into every later correlation: the fix-up the parser's own
+    warning invites left the record claiming truncation with
+    records_consumed frozen at the old cap. That inverts the marker's purpose,
+    in the direction that makes an analyst discard good data.
+    """
+    import logging
+    from types import SimpleNamespace
+
+    from clew.cli import _apply_correlation, _correlation_summary
+
+    log = logging.getLogger("test")
+    logfile = tmp_path / "drtrace.1.7.log"
+    logfile.write_text(
+        "# drtrace v2 pid=1 tid=7\n"
+        + "".join(
+            f"T7 pc=0x40{i:04x} cmp seq={i + 2} src0=reg:eax=0x{i} src1=imm=0x1 jcc=jz\n"
+            for i in range(50)
+        )
+    )
+    record = {"candidates": [], "sample_sha256": "x"}
+
+    capped = _apply_correlation(
+        dict(record), [logfile], "drtrace",
+        SimpleNamespace(max_cmp_records=10, module_base=None), log,
+    )
+    assert capped["channel3_truncated"] is True
+
+    # The capped record is what a later run loads from disk.
+    complete = _apply_correlation(
+        capped, [logfile], "drtrace",
+        SimpleNamespace(max_cmp_records=0, module_base=None), log,
+    )
+    assert "channel3_truncated" not in complete
+    assert "channel3_records_consumed" not in complete
+    assert "TRUNCATED" not in _correlation_summary(complete)
+
+
+def test_runtime_weight_survives_a_malformed_record():
+    """A malformed-but-valid-JSON record must not raise out of the guard.
+
+    `_would_regress` guards only the json.loads, so a TypeError from the weight
+    computation reached _emit_record and then main(), which catches only
+    RecordRegression -- a bare traceback where the boolean helper it replaced
+    simply returned True.
+    """
+    from clew.cli import _runtime_weight
+
+    assert _runtime_weight({"candidates": [{"comparison_candidates": 3}]}) == 0
+    assert _runtime_weight({"candidates": [{"comparison_candidates": "abc"}]}) == 0
+    assert _runtime_weight({"candidates": "not a list"}) == 0
+    assert _runtime_weight({"candidates": [None, 7]}) == 0
+    # A string must not satisfy the channel test by substring: "drio" in "drio".
+    assert _runtime_weight({"candidates": [{"candidate_values": [{"source_channels": "drio"}]}]}) == 0
+    assert _runtime_weight({"candidates": [{"candidate_values": [{"source_channels": ["drio"]}]}]}) == 1
+
+
+def test_atomic_write_preserves_mode_and_symlinks(tmp_path):
+    """os.replace installs a new inode, so identity and mode must be carried.
+
+    Without this a record at 0o600 came back at the umask default, silently
+    widening every rewrite on a shared host holding malware-derived data, and a
+    symlinked path was replaced by a regular file while the real store kept
+    stale content.
+    """
+    import os
+    import stat
+
+    from clew.cli import _write_atomically
+
+    record = tmp_path / "r.json"
+    record.write_text('{"old": 1}')
+    os.chmod(record, 0o600)
+    _write_atomically(record, '{"new": 1}')
+    assert stat.S_IMODE(record.stat().st_mode) == 0o600
+    assert json.loads(record.read_text()) == {"new": 1}
+
+    real = tmp_path / "real_store.json"
+    real.write_text('{"old": 1}')
+    link = tmp_path / "link.json"
+    link.symlink_to(real)
+    _write_atomically(link, '{"new": 1}')
+    assert link.is_symlink()
+    assert json.loads(real.read_text()) == {"new": 1}
+
+
+def test_atomic_write_temp_name_is_process_unique():
+    """A shared temp name let two runs on one sample fight over one file.
+
+    The loser died on an uncaught FileNotFoundError out of os.replace, and the
+    failure path unlinked a temporary another process still owned.
+    """
+    import inspect
+    import os
+
+    from clew import cli
+
+    source = inspect.getsource(cli._write_atomically)
+    assert "os.getpid()" in source, "the temporary name must be process-scoped"
+    assert f".{os.getpid()}.tmp" == f".{os.getpid()}.tmp"
+
+
+def test_enospc_propagates_rather_than_writing_in_place(tmp_path):
+    """The permission fallback must not catch a full disk.
+
+    Falling back to a direct write is right when the directory will not take a
+    new entry, and wrong for ENOSPC: writing in place is exactly how a full
+    disk truncates the record this function exists to protect.
+    """
+    import errno
+    from unittest import mock
+
+    from clew.cli import _write_atomically
+
+    record = tmp_path / "r.json"
+    original = '{"old": 1}'
+    record.write_text(original)
+
+    real_write = Path.write_text
+
+    def no_space(self, text, *a, **k):
+        if ".tmp" in self.name:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_write(self, text, *a, **k)
+
+    with mock.patch.object(Path, "write_text", no_space), pytest.raises(OSError):
+        _write_atomically(record, '{"new": 1}')
+
+    assert record.read_text() == original
+
+
+def test_an_unreadable_task_directory_is_an_error(tmp_path):
+    """glob swallows the scandir error, so readability needs its own check.
+
+    An unreadable `files/` returned no matches and raised nothing, so the
+    `except OSError` around the glob never fired and a group-restricted
+    directory -- which doctor itself calls the common case -- still produced a
+    zero-observation record at exit 0.
+    """
+    import os
+
+    from clew.channels.cape.client import CapeClient, CapeError
+
+    files = tmp_path / "42" / "files"
+    files.mkdir(parents=True)
+    (files / "drtrace.1.7.log").write_text(
+        "# drtrace v2 pid=1 tid=7\n"
+        "T7 pc=0x401000 cmp seq=2 src0=reg:eax=0x1 src1=imm=0x1 jcc=jz\n"
+    )
+    client = CapeClient.__new__(CapeClient)
+    os.chmod(files, 0o000)
+    try:
+        with pytest.raises(CapeError):
+            client.fetch_trace_logs(42, storage_root=tmp_path)
+        # The dashboard column degrades to None, as its docstring promises.
+        assert client.count_cmplog_lines(42, storage_root=tmp_path) is None
+    finally:
+        os.chmod(files, 0o755)
+    assert client.count_cmplog_lines(42, storage_root=tmp_path) == 1

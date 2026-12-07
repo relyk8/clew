@@ -385,7 +385,9 @@ def test_cache_read_matching_key_attempts_load(tmp_path):
     (tmp_path / f"{sha}.floss.key.json").write_text(
         json.dumps(pipeline._floss_cache_key(sha, None))
     )
-    with pytest.raises(Exception) as ei:
+    # FlossCacheStale specifically: _cmd_static catches that type by name, so a
+    # different exception reaching it is a traceback rather than a clean error.
+    with pytest.raises(pipeline.FlossCacheStale) as ei:
         pipeline._floss_cache_read(sha, None, tmp_path)
     message = str(ei.value)
     assert "cache data" in message, message
@@ -531,7 +533,21 @@ def test_floss_cache_key_changes_when_the_emulator_changes():
             return pipeline._floss_cache_key("abc123", None)
 
     assert key_with("1.3.2") != key_with("1.4.0")
-    assert "vivisect" in pipeline._key_diff(key_with("1.3.2"), key_with("1.4.0"))
+
+    # The diff must name the component that MOVED and not its neighbour. A
+    # top-level comparison printed both whole dicts under `emulator_versions`,
+    # so vivisect was named even when only viv-utils had changed.
+    moved = pipeline._key_diff(key_with("1.3.2"), key_with("1.4.0"))
+    assert "vivisect" in moved, moved
+
+    def key_with_viv_utils(version: str) -> dict:
+        versions = {"vivisect": "1.3.2", "viv-utils": version, "flare-floss": "3.1.1"}
+        with mock.patch.object(pipeline, "_package_version", versions.__getitem__):
+            return pipeline._floss_cache_key("abc123", None)
+
+    other = pipeline._key_diff(key_with_viv_utils("0.8.1"), key_with_viv_utils("0.9.0"))
+    assert "viv-utils" in other, other
+    assert "vivisect" not in other.replace("viv-utils", ""), other
 
 
 def test_an_undatable_emulator_refuses_the_cache():
@@ -550,3 +566,54 @@ def test_an_undatable_emulator_refuses_the_cache():
         lambda n: pipeline.FLOSS_VERSION_UNKNOWN if n == "vivisect" else "3.1.1",
     ):
         assert pipeline._undatable_packages() == ["vivisect"]
+
+
+def test_a_floss_failure_is_logged_not_silent(caplog, monkeypatch, tmp_path):
+    """A Channel 1 degradation must be visible in the log.
+
+    Five previously unguarded FLOSS calls now arrive at the degradation
+    handler instead of aborting the run, which made this the quietest failure
+    in the pipeline. An empty index is otherwise indistinguishable in the
+    record from a sample that genuinely had no obfuscated strings, which is the
+    reasoning the capa path a few lines above already states.
+    """
+    import logging
+
+    from clew import pipeline
+    from clew.channels import floss
+
+    sample = tmp_path / "s.exe"
+    sample.write_bytes(b"MZ")
+
+    def boom(*_a, **_k):
+        raise floss.FlossRunError("decoding-feature analysis failed: synthetic")
+
+    monkeypatch.setattr(floss, "run_floss", boom)
+    with caplog.at_level(logging.WARNING, logger="clew.pipeline"):
+        index = pipeline._run_floss_stage(sample, "a" * 64, None, use_cache=False)
+
+    assert index.obfuscated_by_function == {}
+    assert any("FLOSS" in r.message for r in caplog.records), [r.message for r in caplog.records]
+
+
+def test_floss_resource_exhaustion_is_not_degraded(monkeypatch, tmp_path):
+    """MemoryError must not become an empty index.
+
+    Vivisect emulating hostile code can exhaust the host, and both MemoryError
+    and RecursionError are Exception subclasses, so the broad guard swallowed
+    them. Continuing into the Binary Ninja stage on a dead interpreter produces
+    a record whose Channel 1 emptiness means something entirely different from
+    "no strings found".
+    """
+    from clew import pipeline
+    from clew.channels import floss
+
+    sample = tmp_path / "s.exe"
+    sample.write_bytes(b"MZ")
+
+    def exhaust(*_a, **_k):
+        raise MemoryError()
+
+    monkeypatch.setattr(floss, "run_floss", exhaust)
+    with pytest.raises(pipeline.FlossExhausted):
+        pipeline._run_floss_stage(sample, "a" * 64, None, use_cache=False)
