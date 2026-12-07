@@ -486,3 +486,42 @@ def test_a_known_floss_version_still_uses_the_cache(tmp_path, monkeypatch):
     (tmp_path / f"{sha}.floss.key.json").write_text(json.dumps({"floss_version": "9.9.9"}))
     with pytest.raises(P.FlossCacheStale):
         P._floss_cache_read(sha, None, tmp_path)
+
+
+def test_floss_cache_key_changes_when_the_emulator_changes():
+    """A vivisect upgrade must invalidate the cache.
+
+    Stack, tight and decoded strings come out of vivisect's emulator, which
+    flare-floss declares as an open range, so vivisect moves under a fixed
+    flare-floss version. A key carrying only `floss_version` compares equal
+    across that upgrade and serves the previous emulator's output.
+    """
+    from unittest import mock
+
+    from clew import pipeline
+
+    def key_with(viv: str) -> dict:
+        versions = {"vivisect": viv, "viv-utils": "0.8.1", "flare-floss": "3.1.1"}
+        with mock.patch.object(pipeline, "_package_version", versions.__getitem__):
+            return pipeline._floss_cache_key("abc123", None)
+
+    assert key_with("1.3.2") != key_with("1.4.0")
+    assert "vivisect" in pipeline._key_diff(key_with("1.3.2"), key_with("1.4.0"))
+
+
+def test_an_undatable_emulator_refuses_the_cache():
+    """Any undatable key component defeats the key, not just flare-floss.
+
+    Both the read and the write consult `_undatable_packages`, so the two cannot
+    disagree about whether an entry is safe to use.
+    """
+    from unittest import mock
+
+    from clew import pipeline
+
+    with mock.patch.object(
+        pipeline,
+        "_package_version",
+        lambda n: pipeline.FLOSS_VERSION_UNKNOWN if n == "vivisect" else "3.1.1",
+    ):
+        assert pipeline._undatable_packages() == ["vivisect"]

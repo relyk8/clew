@@ -1360,3 +1360,40 @@ def test_display_string_neutralises_terminal_escapes():
     out = cli._display_string("safe\x1b[31mred\x07")
     assert "\x1b" not in out and "\x07" not in out
     assert "\\x1b" in out and "\\x07" in out
+
+
+def test_truncated_parse_marks_the_record_and_the_summary(tmp_path):
+    """A capped parse must say so in the durable record, not only on stderr.
+
+    The record outlives the terminal that produced it. Without the marker a
+    candidate with no comparisons reads as a call the sample never checked,
+    rather than one whose comparisons fell past the cap.
+    """
+    import logging
+    from types import SimpleNamespace
+
+    from clew.cli import _apply_correlation, _correlation_summary
+
+    log = logging.getLogger("test")
+    logfile = tmp_path / "drtrace.1.7.log"
+    logfile.write_text(
+        "# drtrace v2 pid=1 tid=7\n"
+        + "".join(
+            f"T7 pc=0x40{i:04x} cmp seq={i + 2} src0=reg:eax=0x{i} src1=imm=0x1 jcc=jz\n"
+            for i in range(50)
+        )
+    )
+    record = {"candidates": [], "sample_sha256": "x"}
+
+    uncapped = _apply_correlation(
+        dict(record), [logfile], "drtrace", SimpleNamespace(max_cmp_records=0, module_base=None), log
+    )
+    assert "channel3_truncated" not in uncapped
+    assert "TRUNCATED" not in _correlation_summary(uncapped)
+
+    capped = _apply_correlation(
+        dict(record), [logfile], "drtrace", SimpleNamespace(max_cmp_records=10, module_base=None), log
+    )
+    assert capped["channel3_truncated"] is True
+    assert capped["channel3_records_consumed"] == 10
+    assert "TRUNCATED" in _correlation_summary(capped)

@@ -46,6 +46,15 @@
       "minimum": 1,
       "description": "Always 1 in v1."
     },
+    "channel3_truncated": {
+      "type": "boolean",
+      "description": "Present and true when drtrace parsing stopped at the record cap, so every comparison count in this record is a lower bound. Absent means the whole trace was read, OR that the logs were cmplog, whose parser reports truncation only on stderr."
+    },
+    "channel3_records_consumed": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Log lines charged against the cap when channel3_truncated is set. Charged in lines consumed rather than records kept, so it reflects the real spend."
+    },
     "candidates": {
       "type": "array",
       "items": { "$ref": "#/$defs/Candidate" },

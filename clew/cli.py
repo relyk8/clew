@@ -684,13 +684,29 @@ def _apply_correlation(record: dict, logs: list[Path], kind: str | None, args, l
             len(trace.modules),
             len(logs),
         )
-        return correlate_trace(record, trace, module_base=args.module_base)
+        enriched = correlate_trace(record, trace, module_base=args.module_base)
+        # The parser stops at the record cap, so the counts above are lower
+        # bounds and the correlation saw part of the run. The record outlives
+        # this terminal, and a later reader cannot otherwise tell a partial
+        # correlation from a complete one: without the marker, a candidate with
+        # no comparisons reads as a call the sample never checked rather than
+        # one whose comparisons were past the cap.
+        if trace.truncated:
+            enriched["channel3_truncated"] = True
+            enriched["channel3_records_consumed"] = trace.records_consumed
+        return enriched
 
     from clew.channels.cape.cmplog_parse import parse_cmplog_files
     from clew.channels.cape.correlate import correlate_record
 
     cmp_records = parse_cmplog_files(logs, max_records=args.max_cmp_records)
     log.info("parsed %d comparison records from %d cmplog log(s)", len(cmp_records), len(logs))
+    # No truncation marker on this path, unlike drtrace above. parse_cmplog_files
+    # returns a bare list, so the caller cannot tell a capped parse from a whole
+    # one: a record count equal to the cap is equally a log that held exactly
+    # that many. Reporting it from here would mean claiming truncation on a
+    # complete trace, so the gap is left open rather than papered over, and the
+    # cap is still logged by the parser itself.
     return correlate_record(record, cmp_records, module_base=args.module_base)
 
 
@@ -705,6 +721,9 @@ def _correlation_summary(record: dict) -> str:
     )
     if produced:
         summary += f", {len(produced)} produced from observed API calls"
+    if record.get("channel3_truncated"):
+        # Qualify every count above, which are lower bounds once the cap hit.
+        summary += " [TRUNCATED at the record cap: counts are lower bounds]"
     return summary
 
 

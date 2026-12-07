@@ -298,28 +298,64 @@ DEFAULT_FLOSS_CACHE = ".floss_cache"
 FLOSS_VERSION_UNKNOWN = "unknown"
 
 
-def _floss_version() -> str:
-    """Installed flare-floss version (part of the cache key: a FLOSS upgrade can
-    change emulation output, so it must invalidate).
+def _package_version(name: str) -> str:
+    """Installed version of one distribution, or FLOSS_VERSION_UNKNOWN.
 
-    Returns FLOSS_VERSION_UNKNOWN when neither the package metadata nor the
-    module attribute answers. That sentinel is a cache REFUSAL, not a version:
-    see _floss_cache_read and _floss_cache_write. Keyed on it, two different
-    FLOSS releases would hash alike and stale emulated strings would be reused
-    silently -- the exact outcome FlossCacheStale exists to halt the run over.
+    That sentinel is a cache REFUSAL, not a version: see _floss_cache_read and
+    _floss_cache_write. Keyed on it, two different releases would hash alike and
+    stale emulated strings would be reused silently -- the exact outcome
+    FlossCacheStale exists to halt the run over.
     """
     try:
         from importlib.metadata import version
 
-        return version("flare-floss")
+        return version(name)
     except Exception:
-        pass
+        return FLOSS_VERSION_UNKNOWN
+
+
+def _floss_version() -> str:
+    """Installed flare-floss version, for the cache key.
+
+    Falls back to the module attribute, which answers for a source checkout that
+    was never pip-installed and so has no distribution metadata.
+    """
+    found = _package_version("flare-floss")
+    if found != FLOSS_VERSION_UNKNOWN:
+        return found
     try:
         import floss
 
         return str(getattr(floss, "__version__", FLOSS_VERSION_UNKNOWN))
     except Exception:
         return FLOSS_VERSION_UNKNOWN
+
+
+def _emulator_versions() -> dict[str, str]:
+    """The versions of the packages that actually produce the emulated strings.
+
+    Stack, tight and decoded strings come out of vivisect's emulator, which
+    flare-floss declares as an open range (`vivisect >=1.1.1`), so vivisect can
+    be upgraded under a fixed flare-floss and change what FLOSS reports. A key
+    carrying only `floss_version` compares equal across that upgrade and serves
+    the previous emulator's output, which is the same defect as keying on the
+    unknown-version sentinel, one dependency layer down.
+
+    Any package here reporting FLOSS_VERSION_UNKNOWN refuses the cache, for the
+    reason given in _package_version.
+    """
+    return {name: _package_version(name) for name in ("vivisect", "viv-utils")}
+
+
+def _undatable_packages() -> list[str]:
+    """Packages whose version is needed for the key but could not be read.
+
+    A non-empty list refuses the cache. Both the read and the write consult this
+    rather than checking flare-floss alone, because any undatable component of
+    the key defeats the key the same way.
+    """
+    versions = {"flare-floss": _floss_version(), **_emulator_versions()}
+    return sorted(n for n, v in versions.items() if v == FLOSS_VERSION_UNKNOWN)
 
 
 def _file_sha256(path) -> str:
@@ -359,6 +395,7 @@ def _floss_cache_key(sha, sigs_path) -> dict:
     return {
         "sample_sha256": sha,
         "floss_version": _floss_version(),
+        "emulator_versions": _emulator_versions(),
         "min_length": FLOSS_MIN_LENGTH,
         "sigs_identity": _sigs_identity(sigs_path),
         "flags": {"static": True, "stack": True, "tight": True, "decoded": True},
@@ -380,15 +417,17 @@ def _floss_cache_read(sha, sigs_path, cache_dir):
     Raise FlossCacheStale if an entry exists but its stored key disagrees. The
     stale check runs BEFORE importing FLOSS, so it's exercised offline.
     """
-    if _floss_version() == FLOSS_VERSION_UNKNOWN:
-        # The version is a key component and the key is the only thing standing
-        # between a FLOSS upgrade and reused emulation output. Unknown cannot
+    undatable = _undatable_packages()
+    if undatable:
+        # These versions are the key components, and the key is the only thing
+        # standing between an upgrade and reused emulation output. Unknown cannot
         # distinguish two releases, so an entry written under one would be
         # served under the other with the keys matching and no stale raised.
         # Refuse the cache instead of keying on a sentinel.
         _log.warning(
-            "FLOSS: version undetermined, so the cache cannot be keyed safely; "
-            "treating as a miss and not writing an entry"
+            "FLOSS: version undetermined for %s, so the cache cannot be keyed "
+            "safely; treating as a miss and not writing an entry",
+            ", ".join(undatable),
         )
         return None
     cache_dir = Path(cache_dir)
@@ -418,11 +457,15 @@ def _floss_cache_write(result, sha, sigs_path, cache_dir) -> None:
     Best-effort: a write failure warns but does not fail the pipeline."""
     from floss.render.json import render as render_floss_json
 
-    if _floss_version() == FLOSS_VERSION_UNKNOWN:
+    undatable = _undatable_packages()
+    if undatable:
         # Writing an entry keyed on the sentinel would make it readable under a
-        # different FLOSS release with the keys matching. Nothing is written, so
-        # the next run re-emulates rather than reusing output it cannot date.
-        _log.warning("FLOSS: version undetermined, not writing a cache entry")
+        # different release with the keys matching. Nothing is written, so the
+        # next run re-emulates rather than reusing output it cannot date.
+        _log.warning(
+            "FLOSS: version undetermined for %s, not writing a cache entry",
+            ", ".join(undatable),
+        )
         return
     cache_dir = Path(cache_dir)
     try:
