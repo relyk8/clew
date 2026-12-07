@@ -311,7 +311,11 @@ def parse_drtrace_lines(lines: Iterable[str], max_records: int | None = None) ->
     nearest-match. A call left unpaired keeps `returned == False`.
     """
     cap = MAX_RECORDS if max_records is None else max_records
-    unlimited = cap == 0
+    # <= 0, not == 0: a negative cap is a limit already exceeded, so it
+    # discarded every record before the first was read. `-1` is the common
+    # spelling of "no limit", and failing open is the safe direction for a
+    # value whose only job is to bound memory.
+    unlimited = cap <= 0
     trace = Trace()
     pid: int | None = None
     # Per-thread stack of in-flight calls, so nesting pairs correctly.
@@ -578,7 +582,11 @@ def parse_drtrace_files(paths: Iterable[Path], max_records: int | None = None) -
     interleave into one consistent ordering.
     """
     cap = MAX_RECORDS if max_records is None else max_records
-    unlimited = cap == 0
+    # <= 0, not == 0: a negative cap is a limit already exceeded, so it
+    # discarded every record before the first was read. `-1` is the common
+    # spelling of "no limit", and failing open is the safe direction for a
+    # value whose only job is to bound memory.
+    unlimited = cap <= 0
     merged = Trace()
     for path in paths:
         # The cap is a budget across all files, not per file: a hostile sample

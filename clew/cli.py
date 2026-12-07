@@ -47,6 +47,26 @@ from clew.pipeline import (
 DEFAULT_CAPA_TIMEOUT = 600
 
 
+def _record_cap(text: str) -> int:
+    """A comparison-record cap: zero means unlimited, negative is refused.
+
+    The parsers test `cap == 0` for unlimited, so a negative value is a limit
+    already exceeded and every comparison is discarded before the first record
+    is read. `-1` is the common spelling of "no limit", and the result was a
+    record asserting the sample compared against nothing, written with exit 0.
+    """
+    try:
+        value = int(text)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(f"not an integer: {text!r}") from e
+    if value < 0:
+        raise argparse.ArgumentTypeError(
+            f"must be 0 (unlimited) or positive, got {value}; a negative cap "
+            f"would discard every comparison record"
+        )
+    return value
+
+
 def _capa_timeout(value: str):
     # --capa takes an optional value, so `clew static --capa sample.exe` makes
     # argparse swallow the sample as the timeout. That is unavoidable with
@@ -214,7 +234,7 @@ def _add_correlate_subparser(sub, parent) -> None:
     )
     s.add_argument(
         "--max-cmp-records",
-        type=int,
+        type=_record_cap,
         default=5_000_000,
         help="cap comparison records loaded from the logs (0 = unlimited); guards "
         "host memory/CPU against a hostile sample's oversized log",
@@ -413,7 +433,7 @@ def _add_run_subparser(sub, parent) -> None:
     )
     s.add_argument(
         "--max-cmp-records",
-        type=int,
+        type=_record_cap,
         default=5_000_000,
         help="cap comparison records loaded from the logs (0 = unlimited); guards "
         "host memory/CPU against a hostile sample's oversized log",
@@ -572,16 +592,41 @@ def _has_runtime_data(record) -> bool:
     return False
 
 
+def _runtime_weight(record) -> int:
+    """How much Channel 3 observation a record carries.
+
+    Counts the three shapes correlation produces: comparisons joined onto a
+    candidate, candidates Channel 3 produced itself, and values it contributed
+    to a static candidate. Presence alone cannot order two correlated records,
+    which is what `_would_regress` needs.
+    """
+    total = 0
+    for candidate in record.get("candidates") or []:
+        total += len(candidate.get("comparison_candidates") or [])
+        if candidate.get("api_resolution") == "runtime":
+            total += 1
+        for value in candidate.get("candidate_values") or []:
+            if "drio" in (value.get("source_channels") or []):
+                total += 1
+    return total
+
+
 def _would_regress(record, path: Path) -> bool:
-    """True if `path` holds runtime data that `record` does not.
+    """True if `path` holds more Channel 3 observation than `record` does.
 
     `static` and `correlate` share a default output path keyed on the sample
     hash, so re-running `static` on an already-correlated sample silently
     replaced a detonation's worth of observation with a record that never had
-    any. The check is deliberately asymmetric: re-running `static` over a
-    `static` record, or re-correlating, replaces like with like and is allowed.
+    any.
+
+    Compared by weight rather than by presence. "Like replacing like" was
+    enforced only at the level of "has any runtime data at all", so a
+    1-comparison record passed the guard and overwrote a 10,000-comparison one
+    with no warning and exit 0. That needs no user error to reach: re-running
+    `correlate --task N` after the task's logs have been partly pruned, or with
+    a smaller --max-cmp-records to bound memory, produces exactly it.
     """
-    if _has_runtime_data(record) or not path.exists():
+    if not path.exists():
         return False
     try:
         existing = json.loads(path.read_text())
@@ -589,7 +634,7 @@ def _would_regress(record, path: Path) -> bool:
         # Unreadable or not JSON: nothing to protect, and refusing here would
         # strand the user behind a file they cannot inspect.
         return False
-    return _has_runtime_data(existing)
+    return _runtime_weight(existing) > _runtime_weight(record)
 
 
 def _emit_record(record, output, summary: str, force: bool = False) -> None:
@@ -607,11 +652,27 @@ def _emit_record(record, output, summary: str, force: bool = False) -> None:
         path = output
     if not force and _would_regress(record, path):
         raise RecordRegression(
-            f"{path} already holds Channel 3 runtime data and this record has none. "
+            f"{path} already holds more Channel 3 runtime data than this record. "
             f"Re-run with --force to overwrite it, or -o <path> to write elsewhere."
         )
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text)
+    # Written to a temporary file and moved into place, so an interrupted write
+    # cannot leave a truncated record. `write_text` opens "w", which destroys the
+    # previous record before the multi-megabyte JSON is written: a failure
+    # part-way -- ENOSPC on the analysis host, where the multi-hundred-megabyte
+    # drtrace logs live -- lost the correlated record that was already there.
+    # `_would_regress` then read the remains as unparseable and declined to
+    # protect them on the next run, so the loss compounded silently.
+    #
+    # os.replace is atomic within a filesystem, and the temporary file sits
+    # beside the target to stay on the same one.
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        tmp.write_text(text)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     logging.getLogger("clew.cli").info("wrote %s: %s", path, summary)
 
 
@@ -1099,10 +1160,22 @@ def _cmd_tasks(args) -> int:
 
 def _run_checkpoint_path(args, record) -> Path:
     # Where `run` parks the static record before handing off to CAPE. `-o -` has
-    # no file to park in, so fall back to the durable default: the safety net
-    # matters most in pipe mode, where nothing else lands on disk.
-    if args.output is None or args.output == Path("-"):
+    # no file to park in, so fall back to a durable path: the safety net matters
+    # most in pipe mode, where nothing else lands on disk.
+    #
+    # In pipe mode that path is NOT the shared default. Sending the checkpoint
+    # there meant `run -o -` could not avoid a file it never named: without
+    # --force it refused and advised "-o <path> to write elsewhere", which is
+    # what the user had already passed, and with --force the static checkpoint
+    # overwrote a correlated record BEFORE the detonation that would have
+    # restored runtime data, so a failed detonation lost the old observations.
+    # A distinct suffix no other verb writes keeps the net without the
+    # collision.
+    if args.output is None:
         return _default_record_path(record)
+    if args.output == Path("-"):
+        default = _default_record_path(record)
+        return default.with_name(default.name.replace(".clew.json", ".static.clew.json"))
     return args.output
 
 

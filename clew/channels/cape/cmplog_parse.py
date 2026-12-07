@@ -147,7 +147,11 @@ def parse_cmplog_lines(lines: Iterable[str], max_records: int | None = None) -> 
     lines are skipped; accumulation stops at `max_records` (default MAX_RECORDS,
     `0` = unlimited)."""
     cap = MAX_RECORDS if max_records is None else max_records
-    unlimited = cap == 0
+    # <= 0, not == 0: a negative cap is a limit already exceeded, so it
+    # discarded every record before the first was read. `-1` is the common
+    # spelling of "no limit", and failing open is the safe direction for a
+    # value whose only job is to bound memory.
+    unlimited = cap <= 0
     records: list[CmpRecord] = []
     for line in lines:
         if len(line) > MAX_LINE_LEN:
@@ -194,7 +198,11 @@ def parse_cmplog_files(paths: Iterable[Path], max_records: int | None = None) ->
     total records are capped at `max_records` (default MAX_RECORDS, `0` =
     unlimited) across all files."""
     cap = MAX_RECORDS if max_records is None else max_records
-    unlimited = cap == 0
+    # <= 0, not == 0: a negative cap is a limit already exceeded, so it
+    # discarded every record before the first was read. `-1` is the common
+    # spelling of "no limit", and failing open is the safe direction for a
+    # value whose only job is to bound memory.
+    unlimited = cap <= 0
     records: list[CmpRecord] = []
     for path in paths:
         if not unlimited and len(records) >= cap:

@@ -1397,3 +1397,136 @@ def test_truncated_parse_marks_the_record_and_the_summary(tmp_path):
     assert capped["channel3_truncated"] is True
     assert capped["channel3_records_consumed"] == 10
     assert "TRUNCATED" in _correlation_summary(capped)
+
+
+def test_a_negative_record_cap_is_refused():
+    """`-1` must not mean "discard every comparison".
+
+    The parsers test `cap == 0` for unlimited, so a negative value was a limit
+    already exceeded and every record was dropped before the first was read.
+    `-1` is the common spelling of "no limit", and the result was a record
+    asserting the sample compared against nothing, written with exit 0.
+    """
+    from clew.cli import build_parser
+
+    parser = build_parser()
+    for good in ("0", "5000"):
+        ns = parser.parse_args(
+            ["correlate", "-r", "x.json", "--log-dir", "d", "--max-cmp-records", good]
+        )
+        assert ns.max_cmp_records == int(good)
+    for bad in ("-1", "-5000"):
+        with pytest.raises(SystemExit):
+            parser.parse_args(
+                ["correlate", "-r", "x.json", "--log-dir", "d", "--max-cmp-records", bad]
+            )
+
+
+def test_a_negative_cap_reaching_a_parser_means_unlimited():
+    """Defence in depth for a programmatic caller the CLI cannot guard."""
+    from clew.channels.cape.drtrace_parse import parse_drtrace_lines
+
+    lines = ["# drtrace v2 pid=1 tid=7"] + [
+        f"T7 pc=0x40{i:04x} cmp seq={i + 2} src0=reg:eax=0x{i} src1=imm=0x1 jcc=jz"
+        for i in range(6)
+    ]
+    assert len(parse_drtrace_lines(lines, max_records=-1).comparisons) == 6
+    assert len(parse_drtrace_lines(lines, max_records=0).comparisons) == 6
+    assert len(parse_drtrace_lines(lines, max_records=3).comparisons) == 3
+
+
+def test_regression_guard_compares_quantity_not_presence(tmp_path):
+    """One comparison must not be allowed to replace ten thousand.
+
+    "Like replacing like" was enforced only at the level of "has any runtime
+    data at all", so a thin record passed the guard and overwrote a rich one
+    with no warning and exit 0. Re-running `correlate --task N` after the logs
+    were partly pruned, or with a smaller --max-cmp-records, reaches it with no
+    user error.
+    """
+    from clew.cli import _would_regress
+
+    def record(n):
+        return {"candidates": [{"comparison_candidates": [{"i": i} for i in range(n)]}]}
+
+    path = tmp_path / "r.json"
+    path.write_text(json.dumps(record(10_000)))
+
+    assert _would_regress(record(1), path) is True
+    assert _would_regress(record(9_999), path) is True
+    assert _would_regress(record(10_000), path) is False
+    assert _would_regress(record(10_001), path) is False
+    # A static record over a correlated one stays refused, as before.
+    assert _would_regress({"candidates": [{}]}, path) is True
+
+
+def test_record_write_is_atomic(tmp_path):
+    """A failed write must leave the previous record intact.
+
+    `write_text` opens "w", destroying the old record before the
+    multi-megabyte JSON is written, so a failure part-way -- ENOSPC on the
+    analysis host, where the hundreds-of-MB drtrace logs live -- lost the
+    correlated record that was there. `_would_regress` then read the remains as
+    unparseable and declined to protect them next run, compounding the loss.
+    """
+    from unittest import mock
+
+    from clew import cli
+
+    path = tmp_path / "r.json"
+    original = json.dumps({"candidates": [{"comparison_candidates": [1, 2, 3]}]})
+    path.write_text(original)
+
+    real_write = Path.write_text
+
+    def fail_on_tmp(self, text, *a, **k):
+        if self.name.endswith(".tmp"):
+            raise OSError(28, "No space left on device")
+        return real_write(self, text, *a, **k)
+
+    with mock.patch.object(Path, "write_text", fail_on_tmp), pytest.raises(OSError):
+        cli._emit_record({"candidates": [{"comparison_candidates": [1, 2, 3, 4]}]},
+                         path, "summary", force=True)
+
+    assert path.read_text() == original
+    assert not (tmp_path / "r.json.tmp").exists()
+
+
+def test_pipe_mode_checkpoint_avoids_the_shared_default():
+    """`run -o -` must not park its checkpoint where correlate writes.
+
+    Sending it to the shared default meant pipe mode could not avoid a file it
+    never named: unforced it refused and advised `-o <path>`, which the user had
+    already passed, and forced it overwrote a correlated record BEFORE the
+    detonation that would have restored runtime data.
+    """
+    from types import SimpleNamespace
+
+    from clew.cli import _default_record_path, _run_checkpoint_path
+
+    record = {"sample_sha256": "ee" + "0" * 62}
+    shared = _default_record_path(record)
+    piped = _run_checkpoint_path(SimpleNamespace(output=Path("-")), record)
+
+    assert piped != shared
+    assert piped.name.endswith(".static.clew.json")
+    assert _run_checkpoint_path(SimpleNamespace(output=None), record) == shared
+
+
+def test_a_bad_task_id_is_an_error_not_an_empty_correlation(tmp_path):
+    """A missing analysis directory must not read as "produced no logs".
+
+    `glob` on a path that does not exist yields nothing and raises nothing, so
+    `correlate --task 999999` wrote a record stating the sample made no
+    observable environment checks and exited 0. A typo in --storage-root did the
+    same, and `clew tasks --show-drtrace` returns 1 for the same condition.
+    """
+    from clew.channels.cape.client import CapeClient, CapeError
+
+    client = CapeClient.__new__(CapeClient)
+    with pytest.raises(CapeError):
+        client.fetch_trace_logs(999_999, storage_root=tmp_path)
+
+    # A real task that genuinely produced nothing stays the benign empty case.
+    (tmp_path / "42" / "files").mkdir(parents=True)
+    assert client.fetch_trace_logs(42, storage_root=tmp_path) == ([], None)

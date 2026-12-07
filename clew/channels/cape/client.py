@@ -256,6 +256,20 @@ class CapeClient:
         correlate against the older, comparison-only logs.
         """
         files_dir = Path(storage_root) / str(task_id) / "files"
+        # A missing directory is a wrong task id or a wrong --storage-root, not
+        # a task whose instrumentation produced nothing. `glob` on a path that
+        # does not exist yields nothing and raises nothing, so the two were
+        # indistinguishable: `correlate --task 999999` warned, correlated
+        # against an empty list, wrote a record stating the sample made no
+        # observable environment checks, and exited 0. A typo in --storage-root
+        # did the same. `clew tasks --show-drtrace` returns 1 for this
+        # condition, so the two verbs disagreed about whether it is an error.
+        if not files_dir.is_dir():
+            raise CapeError(
+                f"no analysis directory at {files_dir}; check the task id and "
+                f"--storage-root. For logs you already hold, use: "
+                f"clew correlate --log-dir <dir>"
+            )
         try:
             for kind in ("drtrace", "cmplog"):
                 # Module tables first. `sorted()` puts `<kind>.<pid>.modules.log`
