@@ -661,6 +661,15 @@ def _bridge_call_site(bv, cs: CallSite, floss: FlossIndex, MLILOps) -> list[Brid
     if not params:
         return [_unresolved(cs, parameter_index=-1)]
 
+    # On the UNTYPED forms `params` holds SSA variables rather than expressions,
+    # because BN has no prototype to shape the arguments with. Those are exactly
+    # the indirect and GetProcAddress-resolved calls, so leaving them unhandled
+    # lost the arguments precisely where the interesting evasion sits. Wrap each
+    # variable in the MLIL_VAR_SSA shape the resolver already walks.
+    call_op = getattr(getattr(call, "operation", None), "name", "")
+    if call_op.endswith("UNTYPED_SSA"):
+        params = [_SSAVarRef(v, getattr(call, "address", cs.call_site_va)) for v in params]
+
     results: list[BridgedCallSite] = []
     for idx, param in enumerate(params):
         traced = _trace_arg(bv, ssa, param, floss, cs.function_va, MLILOps)
@@ -731,6 +740,25 @@ def _call_ops(MLILOps) -> set:
         "MLIL_SYSCALL_UNTYPED_SSA",
     )
     return {getattr(MLILOps, n) for n in names if hasattr(MLILOps, n)}
+
+
+class _SSAVarRef:
+    """An SSA variable presented as the MLIL_VAR_SSA expression `_resolve` walks.
+
+    The UNTYPED call forms expose `params` as SSA variables, not expressions, so
+    there is nothing with an `.operation` for the resolver to dispatch on. This
+    supplies the one shape it needs rather than teaching every branch about a
+    second argument representation.
+    """
+
+    class _Op:
+        name = "MLIL_VAR_SSA"
+
+    operation = _Op()
+
+    def __init__(self, var, address):
+        self.src = var
+        self.address = address
 
 
 def _trace_arg(bv, ssa, expr, floss: FlossIndex, function_va: int, MLILOps):
@@ -830,10 +858,18 @@ def _resolve(bv, ssa, expr, floss, function_va, MLILOps, depth, path, visited):
         def_addr = getattr(definition, "address", None)
         if def_addr is not None:
             path.append(def_addr)
+        # A phi definition is handed on WHOLE, not as its `src`. For every other
+        # operation `src` is the defining expression, but on MLIL_VAR_PHI it is
+        # a list of incoming SSA variables, and a list has no `.operation`, so
+        # passing it made opname empty and fell through to the unresolved case
+        # below -- which left branch 5 unreachable and every control-flow-merged
+        # or loop-carried argument unresolved.
+        definition_op = getattr(getattr(definition, "operation", None), "name", "")
+        onward = definition if definition_op == "MLIL_VAR_PHI" else getattr(definition, "src", None)
         return _resolve(
             bv,
             ssa,
-            getattr(definition, "src", None),
+            onward,
             floss,
             function_va,
             MLILOps,
@@ -989,6 +1025,25 @@ def _address_of_stack_var(e):
     return None
 
 
+def _is_constant_value(val) -> bool:
+    """True if BN's dataflow gave this a constant or constant-pointer value.
+
+    Checks the enum by *name*, for the reason `_is_stack_var` documents:
+    `RegisterValueType` is an IntEnum, so `str(RegisterValueType.ConstantValue)`
+    is "2" and `str(ConstantPointerValue)` is "3". A `"Constant" in str(...)`
+    test is therefore always False, which silently disabled every caller --
+    constant array indices degraded to the whole-run path, and the spilled
+    pointer fast path never returned.
+    """
+    if val is None:
+        return False
+    t = getattr(val, "type", None)
+    if t is None:
+        return False
+    name = getattr(t, "name", None) or str(t)
+    return "Constant" in name
+
+
 def _const_offset(offset_expr):
     """The constant byte-offset of an index expression, or None if it varies."""
     if offset_expr is None:
@@ -996,7 +1051,7 @@ def _const_offset(offset_expr):
     if getattr(getattr(offset_expr, "operation", None), "name", "") in _CONST_OPS:
         return getattr(offset_expr, "constant", None)
     val = getattr(offset_expr, "value", None)
-    if val is not None and "Constant" in str(getattr(val, "type", "")):
+    if _is_constant_value(val):
         return getattr(val, "value", None)
     return None
 
@@ -1007,7 +1062,7 @@ def _const_string_from_value(bv, expr):
     val = getattr(expr, "value", None)
     if val is None:
         return None
-    if "Constant" not in str(getattr(val, "type", "")):
+    if not _is_constant_value(val):
         return None
     ptr = getattr(val, "value", None)
     if not isinstance(ptr, int):
@@ -1070,38 +1125,93 @@ def _ssa_def(ssa, var):
     return d
 
 
+# A recovered string is fed to a sample as the value an API returned, so a wrong
+# one is worse than none.
+#
+# Deliberately 2 rather than BN's analysis default of 4: drive roots are the
+# shortest strings an environment check passes (`"C:\\"` is three characters,
+# `"A:\\"` likewise) and a floor of 4 would discard them. The guard against a
+# single stray byte is the printability check at each use, not the length alone.
+MIN_RECOVERED_STRING = 2
+
+
 def _read_string_at(bv, addr):
-    """(value, 'ascii'|'utf16') for a string at addr, else None. Tries BN's
-    string reference first (respects analysis), then ascii, then a wide read."""
+    """(value, 'ascii'|'utf16') for a string STARTING at addr, else None.
+
+    Tries BN's string reference first, which respects its analysis, then a
+    direct ascii read, then a wide read.
+
+    `get_string_at` returns the discovered string that CONTAINS addr, measured
+    from that string's own start, so a pointer into the middle of one yields a
+    different string from the one the sample passed: with `"kernel32.dll"`
+    discovered at 0x401100, querying 0x401106 returns `"kernel32.dll"` where the
+    argument means `"32.dll"`. Only a reference beginning exactly at addr is
+    accepted.
+    """
     try:
         ref = bv.get_string_at(addr)
     except Exception:  # noqa: BLE001
         ref = None
     if ref is not None and getattr(ref, "value", None):
-        return (ref.value, "ascii")
+        # `start` is absent on an older BN; without it the extent cannot be
+        # checked, so the reference is used as before rather than discarded.
+        start = getattr(ref, "start", None)
+        if start is None or start == addr:
+            return (ref.value, "ascii")
 
     try:
-        a = bv.get_ascii_string_at(addr, min_length=1)
+        # min_length, not 1. BN counts bytes while 0 < c <= 0x7f and accepts at
+        # the terminator, so min_length=1 matches any single printable byte
+        # followed by a zero: a pointer to `int g_flag = 1` comes back as the
+        # string "\x01", and an IAT slot holding 0x00401234 as "4\x12@". Both
+        # then reach a candidate as a recovered static value.
+        a = bv.get_ascii_string_at(addr, min_length=MIN_RECOVERED_STRING)
     except Exception:  # noqa: BLE001
         a = None
     if a is not None and getattr(a, "value", None):
-        return (a.value, "ascii")
+        # Printability is checked here and not only on the wide path. BN counts
+        # any byte in 0x01..0x7f, so an IAT slot holding 0x00401234 reads as
+        # "4\x12@": long enough to pass a length floor, and not a string.
+        if a.value.isprintable():
+            return (a.value, "ascii")
 
-    # Wide (UTF-16LE) fallback: read up to a NUL-NUL, decode leniently.
+    # Wide (UTF-16LE) fallback: read up to an ALIGNED NUL-NUL, decode leniently.
     try:
         raw = bv.read(addr, 512)
     except Exception:  # noqa: BLE001
         raw = b""
     if raw:
-        end = raw.find(b"\x00\x00")
-        chunk = raw[: end if end != -1 else len(raw)]
-        if len(chunk) >= 2:
-            try:
-                decoded = chunk.decode("utf-16-le", errors="ignore").rstrip("\x00")
-            except Exception:  # noqa: BLE001
-                decoded = ""
-            if decoded and decoded.isprintable():
-                return (decoded, "utf16")
+        # `find` is byte-granular and would stop at the first adjacent zero pair
+        # wherever it falls, which for L"ntdll.dll" is index 17: the high byte
+        # of the final character plus the first terminator byte. The chunk is
+        # then odd-length and errors="ignore" silently drops the dangling unit,
+        # yielding "ntdll.dl" -- a string the sample never passed, which
+        # isprintable() accepts. Scan on even offsets only.
+        end = -1
+        for i in range(0, len(raw) - 1, 2):
+            if raw[i] == 0 and raw[i + 1] == 0:
+                end = i
+                break
+        # No terminator in 512 bytes means this is not a terminated wide string
+        # in reach, rather than a 256-character one. Decline instead of
+        # returning the whole window.
+        if end != -1:
+            chunk = raw[:end]
+            if len(chunk) >= 2 * MIN_RECOVERED_STRING:  # bytes, so 2x the char floor
+                try:
+                    decoded = chunk.decode("utf-16-le", errors="ignore").rstrip("\x00")
+                except Exception:  # noqa: BLE001
+                    decoded = ""
+                # isprintable() alone is not enough: an IAT slot holding
+                # 0x00401234 decodes as U+1234 U+0040, which is printable
+                # Ethiopic, so a pointer becomes a "string". Require printable
+                # ASCII, which is what a path, key name, DLL name or computer
+                # name recovered for comparison actually is. A genuinely
+                # non-ASCII wide value is declined rather than guessed, which
+                # loses a Cyrillic username and is the intended direction: a
+                # fabricated comparison value is worse than a missing one.
+                if decoded and all(0x20 <= ord(c) <= 0x7E for c in decoded):
+                    return (decoded, "utf16")
     return None
 
 
