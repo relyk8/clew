@@ -61,12 +61,27 @@ DEFAULT_CAPA_RULES = "/path/to/capa-rules"
 DEFAULT_CAPA_SIGS = "/path/to/capa-src/sigs"
 
 
+def _env_or(name: str, default: str) -> str:
+    """An environment value, treating empty as unset.
+
+    `os.environ.get(name, default)` returns "" for a variable set to the empty
+    string, which a `KEY=` line in a config file produces. That defeated the
+    default rather than selecting it: `Path("")` is `.`, so capa was invoked as
+    `-r .`, failed, and degraded to no_capa_signal. doctor meanwhile reported
+    the variable as "not set", so the two components disagreed about the same
+    state, which is the failure doctor exists to prevent. The parser keeps
+    reporting what the file says; what empty MEANS is decided here.
+    """
+    value = os.environ.get(name)
+    return value if value else default
+
+
 def _default_capa_rules() -> str:
-    return os.environ.get("CLEW_CAPA_RULES", DEFAULT_CAPA_RULES)
+    return _env_or("CLEW_CAPA_RULES", DEFAULT_CAPA_RULES)
 
 
 def _default_capa_sigs() -> str:
-    return os.environ.get("CLEW_CAPA_SIGS", DEFAULT_CAPA_SIGS)
+    return _env_or("CLEW_CAPA_SIGS", DEFAULT_CAPA_SIGS)
 
 
 # --- pure record assembly (no heavy imports; fully offline-testable) ---------

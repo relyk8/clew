@@ -298,12 +298,20 @@ class CapeClient:
         storage_root: str | Path = "/opt/CAPEv2/storage/analyses",
     ) -> int | None:
         """
-        Count real trace records (non-comment, non-blank) across a task's logs.
+        Count trace records the correlator can use, across a task's logs.
 
-        Feeds a dashboard RECORDS column, so it degrades to None (never raises)
-        when the logs are missing or unreadable. Counts whichever client's logs
-        the task has, so the column stays meaningful across the drtrace
-        transition rather than reading zero for every new run.
+        Feeds a dashboard RECORDS column whose documented job is to answer "did
+        anything come back", so it degrades to None (never raises) when the logs
+        are missing or unreadable. Counts whichever client's logs the task has,
+        so the column stays meaningful across the drtrace transition rather than
+        reading zero for every new run.
+
+        Counts only lines opening with a record tag the parsers accept, and skips
+        the module table. Counting every non-comment line included the `M` lines
+        and lines the parser rejects as malformed, so a detonation where
+        DynamoRIO loaded and the sample died immediately showed a healthy count
+        -- the analyst read Channel 3 as successful and the correlation then
+        yielded nothing.
         """
         try:
             logs, _kind = self.fetch_trace_logs(task_id, storage_root)
@@ -312,10 +320,20 @@ class CapeClient:
         total = 0
         try:
             for log in logs:
+                # The module table is provenance, not observation; it is one
+                # handful of lines per process and always present on a run that
+                # started at all, so counting it cannot distinguish a working
+                # detonation from a dead one.
+                if "modules" in log.name:
+                    continue
                 with log.open("r", errors="replace") as f:
                     for line in f:
                         s = line.strip()
-                        if s and not s.startswith("#"):
+                        if not s or s.startswith("#"):
+                            continue
+                        # `C`/`R` are drtrace API records, `T<tid>` a comparison
+                        # in either format, `B` a basic-block cover record.
+                        if s[0] in ("C", "R", "B", "T"):
                             total += 1
         except (PermissionError, OSError):
             return None

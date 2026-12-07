@@ -285,3 +285,31 @@ def test_doctor_does_not_import_binary_ninja_without_the_license_flag(monkeypatc
             license_check=False,
         )
     assert called == []
+
+
+def test_cape_storage_check_probes_a_task_directory(tmp_path):
+    """doctor must catch the permission case that breaks `correlate --task`.
+
+    The check tested is_dir and R_OK on the storage ROOT, but the run needs a
+    per-task `files/` directory readable AND traversable, and CAPE's
+    per-analysis directories are commonly group-restricted. So doctor reported
+    ok where correlate then failed -- the one Channel 3 prerequisite this check
+    is positioned to catch before a Binary Ninja seat has been checked out.
+    """
+    import os
+
+    from clew.doctor import OK, WARN, check_cape_storage
+
+    assert check_cape_storage(str(tmp_path)).status == OK
+
+    files = tmp_path / "42" / "files"
+    files.mkdir(parents=True)
+    assert check_cape_storage(str(tmp_path)).status == OK
+
+    os.chmod(files, 0o000)
+    try:
+        result = check_cape_storage(str(tmp_path))
+        assert result.status == WARN
+        assert "files" in result.detail
+    finally:
+        os.chmod(files, 0o755)

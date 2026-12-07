@@ -1530,3 +1530,105 @@ def test_a_bad_task_id_is_an_error_not_an_empty_correlation(tmp_path):
     # A real task that genuinely produced nothing stays the benign empty case.
     (tmp_path / "42" / "files").mkdir(parents=True)
     assert client.fetch_trace_logs(42, storage_root=tmp_path) == ([], None)
+
+
+def test_poll_ceiling_follows_the_requested_timeout():
+    """A long detonation must not be reported as a failure.
+
+    `poll`'s 600s default is shorter than a timeout a caller may legitimately
+    ask for, and neither call site passed one: `clew run -T 900` spends 900s in
+    the guest alone, so polling gave up and returned a failure for a task that
+    reported normally minutes later.
+    """
+    from types import SimpleNamespace
+
+    from clew.cli import _poll_ceiling
+
+    assert _poll_ceiling(SimpleNamespace(timeout=None)) == 600.0
+    assert _poll_ceiling(SimpleNamespace(timeout=120)) == 600.0
+    assert _poll_ceiling(SimpleNamespace(timeout=900)) > 900
+    assert _poll_ceiling(SimpleNamespace(timeout=3600)) > 3600
+
+
+def test_capa_timeout_refuses_a_value_it_cannot_meet():
+    """`--capa=0` must not record no_capa_signal for a capa that never ran.
+
+    Zero is not "skip capa", it is a capa that times out before it starts, and
+    the record then claimed capa ran and found nothing usable. The schema
+    distinguishes that from null, which means classification was skipped, and
+    scripts/analyze_channel0.py aggregates the field across a corpus.
+    """
+    import argparse
+
+    from clew.cli import _capa_timeout
+
+    assert _capa_timeout("600") == 600
+    for bad in ("0", "-1"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            _capa_timeout(bad)
+
+
+def test_empty_env_value_falls_back_to_the_default():
+    """`KEY=` in a config file must not defeat the default behind it.
+
+    os.environ.get returns "" for a variable set empty, and Path("") is ".",
+    so capa was invoked as `-r .`, failed, and degraded to no_capa_signal --
+    while doctor reported the variable as "not set". The parser still reports
+    what the file says; what empty MEANS is decided at the consumer.
+    """
+    import os
+
+    from clew.pipeline import DEFAULT_CAPA_RULES, _default_capa_rules
+
+    previous = os.environ.get("CLEW_CAPA_RULES")
+    try:
+        os.environ["CLEW_CAPA_RULES"] = ""
+        assert _default_capa_rules() == DEFAULT_CAPA_RULES
+        os.environ["CLEW_CAPA_RULES"] = "/real/rules"
+        assert _default_capa_rules() == "/real/rules"
+    finally:
+        if previous is None:
+            os.environ.pop("CLEW_CAPA_RULES", None)
+        else:
+            os.environ["CLEW_CAPA_RULES"] = previous
+
+
+def test_records_column_counts_usable_records_only(tmp_path):
+    """The RECORDS column must distinguish a working run from a dead one.
+
+    Counting every non-comment line included the module table and lines the
+    parser rejects, so a detonation where DynamoRIO loaded and the sample died
+    immediately showed a healthy count; the analyst read Channel 3 as
+    successful and the correlation then yielded nothing.
+    """
+    from clew.channels.cape.client import CapeClient
+
+    files = tmp_path / "1" / "files"
+    files.mkdir(parents=True)
+    (files / "drtrace.100.modules.log").write_text(
+        "# drtrace v2 pid=100 modules\n"
+        + "".join(f"M seq={i} base=0x40{i}000 end=0x40{i}fff name=6162\n" for i in range(12))
+    )
+    (files / "drtrace.100.7.log").write_text(
+        "# drtrace v2 pid=100 tid=7\n"
+        + "garbage line\n" * 7
+        + "C seq=1 T7 api=GetTickCount site=0x401000 a0=0x0\n"
+    )
+    client = CapeClient.__new__(CapeClient)
+    assert client.count_cmplog_lines(1, storage_root=tmp_path) == 1
+
+
+def test_requests_fallback_does_not_break_the_handler_it_protects():
+    """The absent-requests fallback must be a class, not an empty tuple.
+
+    `except (CapeError, ())` raises TypeError even when CapeError is what was
+    raised, so the fallback would have broken the branch it was written to
+    preserve rather than simply not matching.
+    """
+    from clew.channels.cape.client import CapeError
+    from clew.cli import _NeverRaised
+
+    try:
+        raise CapeError("x")
+    except (CapeError, _NeverRaised) as exc:
+        assert isinstance(exc, CapeError)

@@ -270,8 +270,45 @@ def check_cape_storage(storage_root: str) -> Check:
             f"{path} not present; `correlate --task` needs CAPE storage on this host",
             fix="use `correlate --cmplog-dir` when running off the CAPE host",
         )
-    if not os.access(path, os.R_OK):
-        return Check("cape storage", WARN, f"{path} not readable", fix=f"check permissions on {path}")
+    # R_OK alone is not enough: traversing into a task's subdirectory needs the
+    # execute bit, and a root that is readable but not traversable reported ok
+    # while `correlate --task` then failed.
+    if not os.access(path, os.R_OK | os.X_OK):
+        return Check(
+            "cape storage",
+            WARN,
+            f"{path} not readable and traversable",
+            fix=f"check permissions on {path} (needs r and x)",
+        )
+    # The run needs a task's own `files/` directory, not just the root. CAPE's
+    # per-analysis directories are commonly group-restricted, which is exactly
+    # the Channel 3 prerequisite this check is positioned to catch before a
+    # Binary Ninja seat has been checked out. Probe the newest numbered task.
+    try:
+        tasks = sorted(
+            (d for d in path.iterdir() if d.is_dir() and d.name.isdigit()),
+            key=lambda d: int(d.name),
+            reverse=True,
+        )
+    except OSError as exc:
+        return Check(
+            "cape storage",
+            WARN,
+            f"{path} could not be listed: {exc}",
+            fix=f"check permissions on {path}",
+        )
+    for task in tasks[:1]:
+        files = task / "files"
+        if files.is_dir() and not os.access(files, os.R_OK | os.X_OK):
+            return Check(
+                "cape storage",
+                WARN,
+                f"{path} is readable but {files} is not",
+                fix=(
+                    f"`correlate --task` reads per-task logs; grant read and execute on "
+                    f"{task} (or copy the logs out and use `correlate --log-dir`)"
+                ),
+            )
     return Check("cape storage", OK, str(path))
 
 

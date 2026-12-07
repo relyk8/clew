@@ -47,6 +47,25 @@ from clew.pipeline import (
 DEFAULT_CAPA_TIMEOUT = 600
 
 
+def _poll_ceiling(args) -> float:
+    """How long to wait for a task to reach a terminal state.
+
+    Derived from the submitted analysis timeout rather than fixed, because
+    `poll`'s 600s default is shorter than a timeout a caller may legitimately
+    ask for: `clew run -T 900` spends 900s inside the guest alone, so polling
+    gave up and reported a failure for a task that reported normally minutes
+    later. The static work survived via the checkpoint, but a successful
+    detonation was recorded as a failed one.
+
+    The margin covers CAPE's own queueing, reversion and reporting around the
+    analysis window, which is not bounded by the analysis timeout.
+    """
+    timeout = getattr(args, "timeout", None)
+    if not isinstance(timeout, (int, float)) or timeout <= 0:
+        return 600.0
+    return max(600.0, float(timeout) * 2 + 300.0)
+
+
 def _record_cap(text: str) -> int:
     """A comparison-record cap: zero means unlimited, negative is refused.
 
@@ -73,13 +92,25 @@ def _capa_timeout(value: str):
     # nargs="?", but the stock error ("invalid int value: 'sample.exe'") explains
     # nothing, so name both working forms instead.
     try:
-        return int(value)
+        seconds = int(value)
     except ValueError:
         raise argparse.ArgumentTypeError(
             f"expected a timeout in seconds, got {value!r}. If that is your sample, "
             f"put --capa after it (clew static SAMPLE --capa) or attach the value "
             f"with '=' (--capa=600)."
         ) from None
+    # A zero or negative timeout is not "skip capa", it is a capa that times out
+    # before it starts, and the record then said derivation_status =
+    # "no_capa_signal". The record's own semantics distinguish null, meaning
+    # classification was skipped, from no_capa_signal, meaning capa ran and
+    # found nothing usable, and scripts/analyze_channel0.py aggregates that
+    # field across a corpus. Omitting --capa is how a run skips it.
+    if seconds < 1:
+        raise argparse.ArgumentTypeError(
+            f"must be at least 1 second, got {seconds}; omit --capa to skip "
+            f"classification instead of asking for a timeout it cannot meet"
+        )
+    return seconds
 
 
 DEFAULT_TASKS_LIMIT = 10
@@ -801,6 +832,13 @@ def _cmd_correlate(args) -> int:
     except FileNotFoundError:
         log.error("record not found: %s", record_path)
         return 1
+    except (OSError, json.JSONDecodeError) as exc:
+        # A file that exists but is not a readable record. Only
+        # FileNotFoundError was handled, so pointing -r at a text file, a
+        # directory or a half-written record gave a bare traceback next to a
+        # perfectly good "record not found" message for the adjacent case.
+        log.error("record not usable: %s (%s)", record_path, exc)
+        return 1
 
     if args.log_dir is not None:
         log_dir = Path(args.log_dir)
@@ -880,7 +918,11 @@ def _cmd_detonate(args) -> int:
 
     if args.wait:
         try:
-            status = c.poll(tid, progress=lambda s: log.info("task %s: %s", tid, s))
+            status = c.poll(
+                tid,
+                max_wait=_poll_ceiling(args),
+                progress=lambda s: log.info("task %s: %s", tid, s),
+            )
         except CapeError as e:
             log.error("%s", e)
             return 2
@@ -1047,16 +1089,26 @@ def _watch(render, interval: float, as_json: bool) -> int:
             sys.stdout.flush()
 
 
+class _NeverRaised(Exception):
+    """Stands in for requests.RequestException when requests is absent.
+
+    An empty tuple cannot be used for this. `except (CapeError, ())` raises
+    TypeError -- "catching classes that do not inherit from BaseException is not
+    allowed" -- even when CapeError is the exception being raised, so the
+    fallback would have broken the branch it was written to preserve rather than
+    simply not matching.
+    """
+
+
 def _requests_exc():
     # The requests base exception, resolved lazily so requests (a Channel-3-only
-    # dep) stays out of the module-top imports. Falls back to a never-matching
-    # empty tuple if requests is somehow absent, so the CapeError branch still works.
+    # dep) stays out of the module-top imports.
     try:
         import requests
 
         return requests.RequestException
     except ImportError:  # pragma: no cover
-        return ()
+        return _NeverRaised
 
 
 def _display_string(text: str) -> str:
@@ -1269,7 +1321,11 @@ def _cmd_run(args) -> int:
     log.info("submitted task %s (package=%s)", tid, args.package)
 
     try:
-        status = c.poll(tid, progress=lambda s: log.info("task %s: %s", tid, s))
+        status = c.poll(
+            tid,
+            max_wait=_poll_ceiling(args),
+            progress=lambda s: log.info("task %s: %s", tid, s),
+        )
     except CapeError as e:
         log.error("%s", e)
         _log_resume(log, checkpoint, tid)
