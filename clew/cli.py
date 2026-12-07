@@ -138,7 +138,11 @@ def _add_static_flags(parser) -> None:
     parser.add_argument(
         "--refresh-floss-cache",
         action="store_true",
-        help="force a FLOSS re-run and overwrite the cache entry (use after a FLOSS/sigs change)",
+        help=(
+            "force a FLOSS re-run and overwrite the cache entry (use after a "
+            "FLOSS/sigs change); has no effect with --no-cache, which also "
+            "disables the write"
+        ),
     )
 
 

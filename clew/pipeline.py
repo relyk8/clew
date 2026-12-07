@@ -449,14 +449,25 @@ def _floss_cache_read(sha, sigs_path, cache_dir):
         )
     from clew.channels import floss  # only needed to actually load
 
-    return floss.load_floss_results(data_path)
+    try:
+        return floss.load_floss_results(data_path)
+    except floss.FlossError as e:
+        # A corrupt KEY file already raised FlossCacheStale naming the fix; a
+        # corrupt or truncated DATA file raised FlossParseError from here, which
+        # is outside _run_floss_stage's guard and outside what _cmd_static
+        # catches, so it surfaced as a traceback with no mention of
+        # --refresh-floss-cache. The writes are not atomic, so a disk-full or
+        # interrupted run is how a half-written data file appears, and every
+        # later run of that sample died the same way.
+        raise FlossCacheStale(
+            f"FLOSS cache data for {sha[:12]} is unreadable: {e}; "
+            f"re-run with --refresh-floss-cache to regenerate, or --no-cache to bypass."
+        ) from e
 
 
 def _floss_cache_write(result, sha, sigs_path, cache_dir) -> None:
     """Persist FLOSS output as native `floss -j` JSON plus a key sidecar.
     Best-effort: a write failure warns but does not fail the pipeline."""
-    from floss.render.json import render as render_floss_json
-
     undatable = _undatable_packages()
     if undatable:
         # Writing an entry keyed on the sentinel would make it readable under a
@@ -468,13 +479,22 @@ def _floss_cache_write(result, sha, sigs_path, cache_dir) -> None:
         )
         return
     cache_dir = Path(cache_dir)
+    # The import and the render are inside the guard, and the guard is
+    # `Exception`, so this really is best-effort as the docstring says. Both ran
+    # outside it: `floss.render.json` has moved between major versions and
+    # nothing enforces the FLOSS_PINS entry, and render_floss_json raises
+    # TypeError on anything it cannot serialise. Either one failed the whole
+    # pipeline AFTER the expensive emulation had already succeeded, which is the
+    # one moment where discarding the run costs most.
     try:
+        from floss.render.json import render as render_floss_json
+
         cache_dir.mkdir(parents=True, exist_ok=True)
         (cache_dir / f"{sha}.floss.json").write_text(render_floss_json(result.raw))
         (cache_dir / f"{sha}.floss.key.json").write_text(
             json.dumps(_floss_cache_key(sha, sigs_path), indent=2, sort_keys=True)
         )
-    except OSError as e:
+    except Exception as e:  # noqa: BLE001 - documented best-effort
         _log.warning("could not write FLOSS cache: %s", e)
 
 
@@ -490,6 +510,17 @@ def _run_floss_stage(
 ):
     from clew.channels.binaryninja.dataflow import FlossIndex
     from clew.channels import floss
+
+    if refresh and not use_cache:
+        # --no-cache disables the write as well as the read, so a refresh
+        # requested alongside it cannot overwrite anything. Said out loud rather
+        # than ignored: the user asked for the entry to be regenerated and no
+        # entry is written, and the "cache disabled -- running" line below reads
+        # as if the request had been honoured.
+        _log.warning(
+            "FLOSS: --refresh-floss-cache has no effect with --no-cache, "
+            "which also disables the cache write; no entry will be written"
+        )
 
     # cache lookup (a stale entry raises FlossCacheStale -> halts the run by design)
     if use_cache and not refresh:

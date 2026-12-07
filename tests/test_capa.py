@@ -83,3 +83,31 @@ def test_run_capa_missing_binary(fixtures_dir, capa_paths):
             sigs_path=sigs,
             capa_bin="capa_does_not_exist_xyz123",
         )
+
+
+def test_an_unusable_capa_binary_degrades_rather_than_aborting(tmp_path):
+    """A --capa-bin that is not runnable must degrade, not kill the run.
+
+    Only FileNotFoundError was converted, so a path pointing at a directory or
+    at a file that lost its +x bit raised PermissionError -- an OSError, but
+    not a FileNotFoundError -- which escaped `except capa.CapaError` in the
+    pipeline and aborted `clew static` with no record. The policy says capa is
+    enrichment and its failure leaves derivation_status = "no_capa_signal".
+    """
+    from clew.channels import capa
+
+    sample = tmp_path / "s.exe"
+    sample.write_bytes(b"MZ")
+    rules = tmp_path / "rules"
+    rules.mkdir()
+    sigs = tmp_path / "sigs"
+    sigs.mkdir()
+    noexec = tmp_path / "noexec"
+    noexec.write_text("#!/bin/sh\n")
+    noexec.chmod(0o644)
+
+    for unusable in (tmp_path, noexec, tmp_path / "absent"):
+        with pytest.raises(capa.CapaError):
+            capa.run_capa(
+                sample, rules_path=rules, sigs_path=sigs, capa_bin=str(unusable), timeout=5
+            )

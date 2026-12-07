@@ -97,14 +97,26 @@ def run_capa(
             timeout=timeout,
             check=False,
         )
-    except FileNotFoundError as e:
-        raise CapaNotFoundError(f"capa binary not found: {capa_bin}") from e
     except subprocess.TimeoutExpired as e:
         # Convert to the channel's own error type so the pipeline's
         # `except CapaError` degrades to no_capa_signal, which is what the
         # degradation policy promises. The message keeps the words "timed out"
         # because scripts/batch_channel0.py sniffs for them.
         raise CapaTimeoutError(f"capa timed out after {timeout}s on {sample_path}") from e
+    except OSError as e:
+        # Every way the OS can refuse to run the binary, not only a missing
+        # path. A --capa-bin pointing at a directory or at a file that lost its
+        # +x bit raises PermissionError, which is an OSError but not a
+        # FileNotFoundError, so it escaped `except capa.CapaError` in the
+        # pipeline and killed a run the degradation policy says should continue
+        # with no_capa_signal. This is the same shape as the bug CapaTimeoutError
+        # exists to fix, and CapaNotFoundError's own docstring already claimed to
+        # cover "not executable".
+        #
+        # Ordered after TimeoutExpired deliberately: that is a subclass of
+        # SubprocessError, not OSError, so the two do not overlap, but keeping
+        # the specific conversion first survives a future reshuffle.
+        raise CapaNotFoundError(f"capa binary not usable: {capa_bin} ({e})") from e
 
     if proc.returncode != 0:
         stderr = proc.stderr.decode("utf-8", errors="replace")

@@ -256,8 +256,8 @@ def run_floss(
     deobf = enable_stack or enable_tight or enable_decoded
     if deobf:
         # 2. build the vivisect workspace (the expensive step).
-        sigs = sigs_path if sigs_path is not None else (fm.get_default_root() / "sigs")
         try:
+            sigs = sigs_path if sigs_path is not None else (fm.get_default_root() / "sigs")
             sigpaths = fm.get_signatures(Path(sigs))
             vw = fm.load_vw(sample_path, fmt, sigpaths, save_workspace)
         except fm.WorkspaceLoadError as e:
@@ -265,23 +265,42 @@ def run_floss(
         except Exception as e:
             raise FlossRunError(f"workspace setup failed: {e}") from e
 
-        doc.metadata.imagebase = fm.get_imagebase(vw)
+        # Every FLOSS call is wrapped, not only the extraction ones. The four
+        # bare calls here -- get_imagebase, find_decoding_function_features, the
+        # tightloop partitions and the top-function selection -- raised straight
+        # past `except floss.FlossError` in the pipeline and aborted `clew
+        # static` with no record, where the degradation policy says Channel 1
+        # failing leaves the bridge running on an empty index.
+        #
+        # find_decoding_function_features is the emulation sweep over every
+        # selected function, so it is the single most likely place to raise on
+        # adversarial code: precisely the input this tool exists for.
+        try:
+            doc.metadata.imagebase = fm.get_imagebase(vw)
+        except Exception as e:
+            raise FlossRunError(f"imagebase read failed: {e}") from e
 
         try:
             selected_functions = fm.select_functions(vw, None)
-        except ValueError as e:
+        except Exception as e:
             raise FlossRunError(f"function selection failed: {e}") from e
 
-        decoding_features, _library = fm.find_decoding_function_features(
-            vw, selected_functions, disable_progress=True
-        )
+        try:
+            decoding_features, _library = fm.find_decoding_function_features(
+                vw, selected_functions, disable_progress=True
+            )
+        except Exception as e:
+            raise FlossRunError(f"decoding-feature analysis failed: {e}") from e
 
         # 3. stack strings — exclude tight-loop functions when tight is on,
         #    matching main()'s FP-avoidance logic.
         if enable_stack:
             stack_funcs = selected_functions
             if enable_tight:
-                stack_funcs = fm.get_functions_without_tightloops(decoding_features)
+                try:
+                    stack_funcs = fm.get_functions_without_tightloops(decoding_features)
+                except Exception as e:
+                    raise FlossRunError(f"tightloop partition failed: {e}") from e
             try:
                 doc.strings.stack_strings = fm.extract_stackstrings(
                     vw, stack_funcs, min_length, disable_progress=True
@@ -291,7 +310,10 @@ def run_floss(
 
         # 4. tight strings
         if enable_tight:
-            tight_funcs = fm.get_functions_with_tightloops(decoding_features)
+            try:
+                tight_funcs = fm.get_functions_with_tightloops(decoding_features)
+            except Exception as e:
+                raise FlossRunError(f"tightloop partition failed: {e}") from e
             try:
                 doc.strings.tight_strings = fm.extract_tightstrings(
                     vw, tight_funcs, min_length=min_length, disable_progress=True
@@ -301,9 +323,12 @@ def run_floss(
 
         # 5. decoded strings — top-20 by score + tight fvas, deduped.
         if enable_decoded:
-            top = fm.get_top_functions(decoding_features, 20)
-            fvas = fm.get_function_fvas(top)
-            fvas = fm.append_unique(fvas, fm.get_tight_function_fvas(decoding_features))
+            try:
+                top = fm.get_top_functions(decoding_features, 20)
+                fvas = fm.get_function_fvas(top)
+                fvas = fm.append_unique(fvas, fm.get_tight_function_fvas(decoding_features))
+            except Exception as e:
+                raise FlossRunError(f"decode-target selection failed: {e}") from e
             if fvas:
                 try:
                     doc.strings.decoded_strings = fm.decode_strings(

@@ -371,17 +371,42 @@ def test_cache_read_stale_raises_naming_field(tmp_path):
 
 
 def test_cache_read_matching_key_attempts_load(tmp_path):
-    # a MATCHING key must pass the stale gate and proceed to the FLOSS loader;
-    # without flare-floss installed that surfaces as ImportError (not stale),
-    # which confirms the gate opened rather than the key logic misfiring.
+    """A matching key must pass the stale gate and reach the FLOSS loader.
+
+    The loader then fails on this deliberately empty data file, and that
+    failure is reported as FlossCacheStale naming --refresh-floss-cache: a
+    half-written data file is a cache problem with the same remedy as a
+    half-written key, and the writes are not atomic, so an interrupted run
+    produces exactly this. What distinguishes "gate opened" from "key logic
+    misfired" is the message, which must name the DATA rather than the key.
+    """
     sha = "d" * 64
     (tmp_path / f"{sha}.floss.json").write_text("{}")
     (tmp_path / f"{sha}.floss.key.json").write_text(
         json.dumps(pipeline._floss_cache_key(sha, None))
     )
-    with pytest.raises((ImportError, Exception)) as ei:
+    with pytest.raises(Exception) as ei:
         pipeline._floss_cache_read(sha, None, tmp_path)
-    assert not isinstance(ei.value, pipeline.FlossCacheStale)
+    message = str(ei.value)
+    assert "cache data" in message, message
+    assert "--refresh-floss-cache" in message, message
+
+
+def test_cache_read_truncated_data_names_the_remedy(tmp_path):
+    """A truncated data file must not surface as a bare parser traceback.
+
+    It reached floss.load_floss_results from outside _run_floss_stage's guard
+    and outside what _cmd_static catches, so every later run of that sample
+    died the same way with no mention of the flag that fixes it.
+    """
+    sha = "e" * 64
+    (tmp_path / f"{sha}.floss.json").write_text('{"truncated": ')
+    (tmp_path / f"{sha}.floss.key.json").write_text(
+        json.dumps(pipeline._floss_cache_key(sha, None))
+    )
+    with pytest.raises(pipeline.FlossCacheStale) as ei:
+        pipeline._floss_cache_read(sha, None, tmp_path)
+    assert "--refresh-floss-cache" in str(ei.value)
 
 
 def test_cache_read_unreadable_key_is_stale(tmp_path):
