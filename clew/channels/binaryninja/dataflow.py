@@ -265,6 +265,29 @@ class FlossIndex:
 
         return cls(static_values=static, obfuscated_by_function=by_func)
 
+    def resolved_against(self, bv) -> FlossIndex:
+        """A copy whose obfuscated loci are keyed on the BN function that holds
+        the code, rather than on the address FLOSS named.
+
+        FLOSS's emulator reports the locus it entered, which under MSVC
+        /INCREMENTAL linking is a one-instruction jump thunk, while Binary Ninja
+        attributes a call site to the thunk's target. The two therefore name the
+        same code by different addresses and the join never matched: measured on
+        the graded fixture, 0 of 8 FLOSS loci were a BN function start, every one
+        of them a thunk whose target BN had enumerated call sites in.
+
+        Each locus is mapped through the function containing it, and a
+        one-instruction unconditional jump is followed to its destination. An
+        unresolvable locus keeps its original key, so this can only add matches.
+        """
+        if not self.obfuscated_by_function:
+            return self
+        remapped: dict[int, list] = {}
+        for locus, entries in self.obfuscated_by_function.items():
+            target = _thunk_target(bv, locus)
+            remapped.setdefault(target if target is not None else locus, []).extend(entries)
+        return FlossIndex(static_values=self.static_values, obfuscated_by_function=remapped)
+
     # dict round-trip for the intermediate JSON / offline tests
     def to_dict(self) -> dict:
         return {
@@ -538,6 +561,35 @@ def _score_static(value: str, floss: FlossIndex) -> tuple[tuple[str, ...], float
     return ((CHANNEL_BN,), CONF_STATIC_BN_ONLY)
 
 
+def _thunk_target(bv, addr):
+    """The function start the code at `addr` really belongs to, or None.
+
+    Resolves in two steps, either of which may be the answer: the function
+    containing `addr`, then, if that function is a single unconditional jump,
+    its destination. BN exposes `is_thunk` but no destination accessor, so the
+    jump target is read from the IL.
+    """
+    try:
+        func = bv.get_function_at(addr)
+        if func is None:
+            containing = bv.get_functions_containing(addr) or []
+            func = containing[0] if containing else None
+        if func is None:
+            return None
+        start = func.start
+        il = func.get_low_level_il_at(start)
+        name = getattr(getattr(il, "operation", None), "name", "") if il is not None else ""
+        if name in ("LLIL_JUMP", "LLIL_TAILCALL"):
+            dest = getattr(il, "dest", None)
+            const = getattr(dest, "constant", None)
+            if isinstance(const, int):
+                inner = bv.get_function_at(const)
+                return inner.start if inner is not None else const
+        return start
+    except Exception:  # noqa: BLE001 - an unresolvable locus keeps its own key
+        return None
+
+
 def _match_obfuscated(function_va: int, floss: FlossIndex) -> Optional[tuple[str, str]]:
     """Shallow association: if BN saw a stack buffer flow into the arg and
     FLOSS reported exactly one obfuscated string in this function, use it.
@@ -630,7 +682,8 @@ def bridge_with_view(
     """
     from binaryninja import MediumLevelILOperation
 
-    return _bridge(bv, call_sites, floss_index or FlossIndex.empty(), MediumLevelILOperation)
+    floss = (floss_index or FlossIndex.empty()).resolved_against(bv)
+    return _bridge(bv, call_sites, floss, MediumLevelILOperation)
 
 
 def _bridge(bv, call_sites: BNCallSites, floss: FlossIndex, MLILOps) -> list[BridgedCallSite]:
@@ -818,6 +871,22 @@ def _resolve(bv, ssa, expr, floss, function_va, MLILOps, depth, path, visited):
     #    to trace, and its definition is followed in branch 4. (Catching stack
     #    vars here shadows the SSA walk and drops almost every argument.)
     if opname == "MLIL_ADDRESS_OF":
+        # The association only makes sense for a buffer the SAMPLE filled. An
+        # OUT parameter is filled by the API, and this branch fires on any
+        # `&stack_var` argument of any call in the function, so without a test
+        # the function's single FLOSS string was handed to every one of them:
+        # `GetUserNameA(&buf, &len)` got it on parameter 0, and
+        # GetComputerNameA, GetVolumeInformationA and GetWindowsDirectoryA all
+        # take an OUT buffer first and are all APIs this channel targets. A
+        # consumer reading that candidate feeds a value the sample never passes.
+        #
+        # Requiring the slot to be written in this function is a heuristic, not
+        # a proof: it still admits an OUT buffer the sample pre-initialises, and
+        # declines a buffer written only through an aliased pointer. It is the
+        # conservative direction, and the alternative is a per-API table of
+        # parameter roles.
+        if not _stack_slot_written(ssa, getattr(expr, "src", None)):
+            return []
         match = _match_obfuscated(function_va, floss)
         if match is None:
             return []
@@ -836,11 +905,21 @@ def _resolve(bv, ssa, expr, floss, function_va, MLILOps, depth, path, visited):
         visited.add(var)
         definition = _ssa_def(ssa, var)
         if definition is None:
-            # No definition in this function. If it's a stack variable, it may
-            # be a live-in buffer FLOSS decoded a string into -> try that
-            # association. Otherwise it's a caller parameter / register live-in,
-            # i.e. inter-procedural, which is out of v1 scope.
-            if _is_stack_var(var):
+            # No definition in this function. If it's a stack LOCAL, it may be
+            # a buffer FLOSS decoded a string into -> try that association.
+            # Otherwise it's a caller parameter or a register live-in, i.e.
+            # inter-procedural, which is out of v1 scope.
+            #
+            # The local test is the storage sign, not `_is_stack_var`. On x86
+            # PE32, the only target here, every parameter is stack-passed, so a
+            # caller's argument IS a stack variable with no definition in this
+            # function -- version 0, live-in. Associating a FLOSS string with it
+            # reports a guessed value for a value flowing in from a caller,
+            # which is exactly what this module's docstring promises not to do:
+            # such a value is reported as unresolved, as evidence the call needs
+            # Channel 3. A register-passed parameter already declined, which is
+            # why the gap read as handled.
+            if _is_stack_local(var):
                 match = _match_obfuscated(function_va, floss)
                 if match is not None:
                     value, source = match
@@ -940,7 +1019,16 @@ def _resolve_array_load(bv, ssa, load_expr, floss, function_va):
     if const_off is not None:
         target = base_storage + const_off
         picked = [e for e in entries if e[0] == target]
-        entries = picked or entries  # fall back to whole run if the slot's absent
+        # An absent slot is a reason to say nothing, not to report the whole
+        # array. The index is a constant, so the sample passes ONE element; when
+        # that slot holds no const-string store -- computed at runtime, or
+        # overwritten -- falling back to the run reported every element as a
+        # value the call site passes. On a four-name module list that turned
+        # `GetModuleHandleA(arr[4])` into four candidate values at 0.7 each,
+        # three of which the call never sees.
+        if not picked:
+            return []
+        entries = picked
 
     findings, seen = [], set()
     for _storage, value, string_va in entries[:MAX_ARRAY_ELEMENTS]:
@@ -981,20 +1069,29 @@ def _enumerate_pointer_array(ssa, base_storage, stride, bv):
             storage = _var_storage(var)
             if storage is None or not _is_stack_var(var):
                 continue
-            slots[storage] = (storage, read[0], const)  # last write wins per slot
+            # Last write wins per slot. This scan is SSA-blind and
+            # path-insensitive, so `if (x) arr[0]="a"; else arr[0]="b";` keeps
+            # whichever instruction iteration came last rather than reporting
+            # both. Recorded as a known imprecision: resolving it means walking
+            # the two stores as alternatives, which is the same multi-value
+            # shape the array itself already has.
+            slots[storage] = (storage, read[0], const)
 
     if base_storage not in slots:
         return []
 
+    # Upward only. `base_storage` is the array's base, the address the call site
+    # indexes from, so its elements are at base + k*stride for k >= 0 and there
+    # is no arr[-1] for the code to index. Walking downward swept in whatever
+    # the compiler happened to place below the array: an unrelated `char *`
+    # local one stride under the base was reported as an extra element the call
+    # site passes, and the existing guard only caught a stray far outside the
+    # run rather than one adjacent to it.
     run = [slots[base_storage]]
     s = base_storage + stride
     while s in slots:
         run.append(slots[s])
         s += stride
-    s = base_storage - stride
-    while s in slots:
-        run.insert(0, slots[s])
-        s -= stride
     return run
 
 
@@ -1079,6 +1176,43 @@ def _var_storage(var):
         return None
     inner = getattr(var, "var", var)  # SSAVariable/aliased -> underlying Variable
     return getattr(inner, "storage", None)
+
+
+def _stack_slot_written(ssa, var) -> bool:
+    """True if any instruction in the function assigns to `var`'s stack slot.
+
+    A buffer FLOSS decoded a string into was written by the sample's own code,
+    so the absence of any write is evidence the slot is an output the API fills
+    rather than an input the sample prepared.
+    """
+    storage = _var_storage(var)
+    if storage is None:
+        return False
+    try:
+        for block in ssa:
+            for insn in block:
+                if getattr(getattr(insn, "operation", None), "name", "") not in _SET_OPS:
+                    continue
+                if _var_storage(getattr(insn, "dest", None)) == storage:
+                    return True
+    except Exception:  # noqa: BLE001 - an unwalkable IL cannot show a write
+        return False
+    return False
+
+
+def _is_stack_local(var) -> bool:
+    """True if `var` is a stack LOCAL rather than an incoming argument.
+
+    Locals sit below the frame pointer and arguments above it, so the storage
+    sign separates them where `_is_stack_var` cannot: both are stack variables.
+    A variable with no readable storage is not treated as a local, because the
+    whole point here is to decline what cannot be shown to be one.
+    """
+    if not _is_stack_var(var):
+        return False
+    inner = getattr(var, "var", var)
+    storage = getattr(inner, "storage", None)
+    return isinstance(storage, int) and storage < 0
 
 
 def _is_stack_var(var) -> bool:

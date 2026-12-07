@@ -632,13 +632,37 @@ def test_resolve_follows_stack_var_to_const_string():
 
 
 def test_resolve_addressof_stack_buffer_uses_floss_obfuscated():
-    """A literal &buffer argument is the obfuscated-string case: associate with
-    FLOSS's decoded/stack/tight output for the function."""
+    """A literal &buffer the SAMPLE filled is the obfuscated-string case.
+
+    The write to the slot is what makes it an input the sample prepared rather
+    than an output the API fills: see the OUT-buffer test below.
+    """
+    buf = _FakeVar(-32)
+    arg = _FExpr("MLIL_ADDRESS_OF", src=buf)
+    wrote = _FExpr("MLIL_SET_VAR_SSA", dest=_FakeVar(-32), src=_FExpr("MLIL_CONST", constant=0))
+    fi = FlossIndex(obfuscated_by_function={0x1000: [("decoded_secret", SOURCE_DECODED)]})
+    findings = bd._resolve(_FBV({}), _FSSA([wrote]), arg, fi, 0x1000, None, 0, [], set())
+    assert [f.value for f in findings] == ["decoded_secret"]
+    assert findings[0].string_source == SOURCE_DECODED
+
+
+def test_resolve_addressof_out_buffer_gets_no_floss_string():
+    """An OUT buffer must not receive the function's FLOSS string.
+
+    This branch fires on any `&stack_var` argument of any call in the function,
+    so without a test the one decoded string was handed to every one of them.
+    GetUserNameA, GetComputerNameA, GetVolumeInformationA and
+    GetWindowsDirectoryA all take an OUT buffer first and are all APIs this
+    channel targets, and a consumer reading that candidate would feed a value
+    the sample never passes.
+
+    A slot the function never writes is the available evidence that the API
+    fills it rather than the sample.
+    """
     arg = _FExpr("MLIL_ADDRESS_OF", src=_FakeVar(-32))
     fi = FlossIndex(obfuscated_by_function={0x1000: [("decoded_secret", SOURCE_DECODED)]})
     findings = bd._resolve(_FBV({}), _FSSA([]), arg, fi, 0x1000, None, 0, [], set())
-    assert [f.value for f in findings] == ["decoded_secret"]
-    assert findings[0].string_source == SOURCE_DECODED
+    assert findings == []
 
 
 def test_resolve_stack_var_without_def_is_unresolved_absent_floss():
@@ -653,3 +677,87 @@ def test_resolve_stack_var_without_def_is_unresolved_absent_floss():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def test_floss_loci_resolve_through_link_thunks():
+    """FLOSS names the thunk, BN names its target, so the join needs a remap.
+
+    FLOSS's emulator reports the locus it entered, which under MSVC
+    /INCREMENTAL linking is a one-instruction jump thunk, while Binary Ninja
+    attributes a call site to the thunk's target. Measured on the graded
+    fixture, 0 of 8 FLOSS loci were a BN function start and all 8 were thunks,
+    so the whole obfuscated-string association could never fire.
+    """
+
+    class _Dest:
+        constant = 0x460510
+
+    class _JumpIL:
+        operation = _FOp("LLIL_JUMP")
+        dest = _Dest()
+
+    class _Thunk:
+        start = 0x429447
+
+        def get_low_level_il_at(self, _addr):
+            return _JumpIL()
+
+    class _Target:
+        start = 0x460510
+
+        def get_low_level_il_at(self, _addr):
+            return None
+
+    class _BV:
+        def get_function_at(self, addr):
+            if addr == 0x429447:
+                return _Thunk()
+            if addr == 0x460510:
+                return _Target()
+            return None
+
+        def get_functions_containing(self, _addr):
+            return []
+
+    index = FlossIndex(obfuscated_by_function={0x429447: [("BMSR", SOURCE_STACKSTRING)]})
+    assert index.obfuscated_for_function(0x460510) == []
+
+    resolved = index.resolved_against(_BV())
+    assert resolved.obfuscated_for_function(0x460510) == [("BMSR", SOURCE_STACKSTRING)]
+
+
+def test_unresolvable_locus_keeps_its_own_key():
+    """Remapping can only add matches, never lose one."""
+
+    class _BV:
+        def get_function_at(self, _addr):
+            raise RuntimeError("no view")
+
+        def get_functions_containing(self, _addr):
+            return []
+
+    index = FlossIndex(obfuscated_by_function={0x1000: [("s", SOURCE_STACKSTRING)]})
+    resolved = index.resolved_against(_BV())
+    assert resolved.obfuscated_for_function(0x1000) == [("s", SOURCE_STACKSTRING)]
+
+
+def test_absent_array_slot_reports_nothing():
+    """A constant index naming a slot with no const-string store yields nothing.
+
+    Falling back to the whole run reported every element of a module-name array
+    as a value the call site passes, where the sample passes exactly one.
+    """
+    base = _FakeVar(-64)
+    addr = _FExpr(
+        "MLIL_ADD",
+        left=_FExpr("MLIL_ADDRESS_OF", src=base),
+        right=_FExpr("MLIL_CONST", constant=4),
+    )
+    load = _FExpr("MLIL_LOAD_SSA", src=addr)
+    # Only slot -64 holds a string; the constant index asks for -60.
+    wrote = _FExpr(
+        "MLIL_SET_VAR_SSA", dest=_FakeVar(-64), src=_FExpr("MLIL_CONST_PTR", constant=0x402000)
+    )
+    bv = _FBV({0x402000: "avghookx.dll"})
+    out = bd._resolve_array_load(bv, _FSSA([wrote]), load, FlossIndex.empty(), 0x1000)
+    assert [f.value for f in out] == []
