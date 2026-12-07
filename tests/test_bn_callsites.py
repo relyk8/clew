@@ -290,3 +290,49 @@ def test_run_reports_pinned_version(fixtures_dir):
         f"BN core version {result.bn_core_version} differs from validated pin; "
         "re-validate and bump BN_PINS."
     )
+
+
+def test_ambiguous_getprocaddress_keeps_the_site_but_not_the_name():
+    """Several resolutions in one function name none of the calls.
+
+    Taking the most recent preceding name is a guess from textual order, and
+    the ordinary idiom defeats it: resolve N pointers up front, then call them,
+    and every call takes the last name. On the graded fixture that put the wrong
+    API on 15 of 17 rows. The site is still recorded, because an indirect call
+    is worth instrumenting and Channel 3 reads the API off the running process,
+    but it carries no name and `schema_emittable` drops it.
+    """
+    from clew.channels.binaryninja.callsites import (
+        RESOLUTION_GETPROCADDRESS,
+        RESOLUTION_UNKNOWN,
+        BNCallSites,
+        CallSite,
+    )
+
+    def site(name, resolution):
+        return CallSite(
+            api_name=name,
+            call_site_va=0x401000,
+            function_va=0x401000,
+            api_resolution=resolution,
+            calling_convention="stdcall",
+            ordinal=None,
+        )
+
+    ambiguous = BNCallSites(
+        sample_path="s.exe",
+        sample_sha256="a" * 64,
+        bn_core_version="4.2",
+        call_sites=[site(None, RESOLUTION_UNKNOWN)],
+    )
+    assert ambiguous.api_names() == set()
+    assert ambiguous.schema_emittable() == []
+
+    unique = BNCallSites(
+        sample_path="s.exe",
+        sample_sha256="a" * 64,
+        bn_core_version="4.2",
+        call_sites=[site("GetTickCount", RESOLUTION_GETPROCADDRESS)],
+    )
+    assert unique.api_names() == {"GetTickCount"}
+    assert len(unique.schema_emittable()) == 1

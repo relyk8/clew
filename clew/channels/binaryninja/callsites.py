@@ -95,12 +95,19 @@ class CallSite:
     """One enumerated API call site. Structural only — no values, no
     dataflow, no comparison semantics (those belong to later units)."""
 
-    api_name: str
+    # None only on an `unknown` resolution, where the site is real but no name
+    # is attributable to it. schema_emittable drops those, so a schema-bound
+    # consumer never sees one.
+    api_name: str | None
     call_site_va: int  # VA of the call instruction
     function_va: int  # VA of the containing function
     api_resolution: str  # one of the RESOLUTION_* constants
     calling_convention: Optional[str]  # None when BN can't determine it
-    ordinal: Optional[int] = None  # populated when api_resolution == ordinal
+    # The ordinal from the PE import entry, when BN exposes one. Present
+    # independently of api_resolution: an import BN resolved to a name can
+    # still have been bound by ordinal, and dropping the number there loses the
+    # one record of how the binding was made.
+    ordinal: int | None = None
 
     def to_dict(self) -> dict:
         """Intermediate-JSON form. VAs as 0x-prefixed lowercase hex strings,
@@ -140,8 +147,12 @@ class BNCallSites:
     # --- convenience accessors (mirror FlossResult.values()/all_strings()) ---
 
     def api_names(self) -> set[str]:
-        """The distinct API names called anywhere in the sample."""
-        return {cs.api_name for cs in self.call_sites}
+        """The distinct API names called anywhere in the sample.
+
+        Unnamed sites are excluded rather than contributing None: an `unknown`
+        resolution means no name is attributable, which is not an API called.
+        """
+        return {cs.api_name for cs in self.call_sites if cs.api_name is not None}
 
     def for_api(self, name: str) -> list[CallSite]:
         """All call sites targeting a given API name."""
@@ -367,6 +378,17 @@ def _collect_call_sites(bv, MediumLevelILOperation) -> list[CallSite]:
                 continue
             if _is_import_thunk(bv, ref_func, SymbolType):
                 continue
+            # A code reference is any instruction mentioning the address, which
+            # is not the same as a call to it. On the graded fixture one of 884
+            # rows was `mov eax, dword [0x004b724c]` -- al-khaser loading the
+            # IsDebuggerPresent import pointer rather than calling it -- emitted
+            # with api_resolution "import". The bridge then finds no MLIL call
+            # there and the row becomes an unresolved candidate telling Channel
+            # 3 to instrument a `mov`. A ref that cannot be confirmed as a
+            # call or jump is skipped; an unreadable IL fails open, so an
+            # analysis gap costs nothing that was working before.
+            if _references_by_calling(ref_func, ref.address) is False:
+                continue
             key = (ref.address, api_name)
             if key in by_key:
                 continue
@@ -421,10 +443,20 @@ def _classify_import_symbol(sym, SymbolType):
     ):
         return ("", RESOLUTION_IMPORT, None)
 
-    if ordinal is not None and (not clean or clean.lower().startswith("ordinal")):
+    # The ordinal is carried whatever the resolution, because it is a fact about
+    # how the import was bound and not a consequence of the name being absent.
+    # Deciding from the name alone discarded it for every import BN managed to
+    # name, and BN resolves well-known ordinal imports to names (ws2_32,
+    # oleaut32), so an import-by-ordinal sample -- a deliberate static-detection
+    # evasion -- was recorded as a by-name import with the ordinal destroyed.
+    #
+    # `resolution` still follows the name, because that is what a consumer uses
+    # to decide whether it has a name to match on, and nothing here can see the
+    # PE import entry to know whether a name hint was present.
+    if not clean or clean.lower().startswith("ordinal"):
         return (clean or f"ordinal_{ordinal}", RESOLUTION_ORDINAL, ordinal)
 
-    return (clean, RESOLUTION_IMPORT, None)
+    return (clean, RESOLUTION_IMPORT, ordinal)
 
 
 def _getprocaddress_call_sites(bv, MediumLevelILOperation, SymbolType) -> list:
@@ -477,19 +509,44 @@ def _getprocaddress_call_sites(bv, MediumLevelILOperation, SymbolType) -> list:
         if not gpa_names or not indirect_calls:
             continue
 
-        # Shallow pairing: each indirect call takes the most recent preceding
-        # GetProcAddress name in the same function.
+        # One resolved name in the function, or none of them is attributable.
+        #
+        # This used to take the most recent preceding GetProcAddress name, which
+        # is a guess from textual order with nothing checking that the resolved
+        # pointer reaches the call. The ordinary idiom defeats it outright:
+        # resolve N pointers up front, then call them, and every call takes the
+        # LAST name. Measured on al-khaser, the graded fixture: sub_477eb0
+        # resolves RegOpenKeyExW, RegQueryValueExW and RegCloseKey and makes
+        # three indirect calls, and all three were named RegCloseKey, while
+        # sub_4782b0's fourteen call sites were all named PDBOpenValidate5. That
+        # was 15 of the 17 getprocaddress rows carrying the wrong API, and the
+        # sample's real registry resolutions missing entirely.
+        #
+        # Naming a site requires the same conservatism `_match_obfuscated`
+        # applies: exactly one candidate, or say nothing. Pairing a specific
+        # pointer to a specific call needs the dataflow this pass does not run,
+        # so fewer named sites is the correct trade -- a consumer told the API
+        # at a site is RegCloseKey when it is RegOpenKeyExW retargets the wrong
+        # call, where an unnamed site merely goes uninstrumented.
+        # The SITE survives an ambiguous resolution even though the NAME does
+        # not. An indirect call is a real call site worth instrumenting, and
+        # Channel 3 reads the API off the running process, so recording it as
+        # `unknown` keeps it available to the runtime channel while
+        # schema_emittable drops it from the static record.
+        unique = len(gpa_names) == 1
         for call in indirect_calls:
             preceding = [n for (a, n) in gpa_names if a < call.address]
             if not preceding:
                 continue
-            api_name = preceding[-1]
+            api_name = preceding[-1] if unique else None
             sites.append(
                 CallSite(
                     api_name=api_name,
                     call_site_va=call.address,
                     function_va=func.start,
-                    api_resolution=RESOLUTION_GETPROCADDRESS,
+                    api_resolution=(
+                        RESOLUTION_GETPROCADDRESS if unique else RESOLUTION_UNKNOWN
+                    ),
                     calling_convention=_calling_convention_name(func),
                     ordinal=None,
                 )
@@ -522,31 +579,53 @@ def _is_forwarder_thunk(func) -> bool:
     return count == 1
 
 
+def _references_by_calling(func, address) -> bool | None:
+    """True if the instruction at `address` calls or jumps, False if it plainly
+    does not, None when the IL cannot say.
+
+    Separating "not a call" from "cannot tell" is what keeps this fail-open: an
+    address whose IL is unavailable is kept, because losing a real call site is
+    worse than admitting a stray reference.
+    """
+    try:
+        il = func.get_low_level_il_at(address)
+    except Exception:  # noqa: BLE001
+        return None
+    if il is None:
+        return None
+    name = getattr(getattr(il, "operation", None), "name", None)
+    if not name:
+        return None
+    # Covers LLIL_CALL, LLIL_CALL_STACK_ADJUST, LLIL_TAILCALL, LLIL_JUMP and
+    # LLIL_JUMP_TO: a tail call through the IAT is a real invocation, and a
+    # jump-table dispatch to an import is too.
+    return "CALL" in name or "JUMP" in name
+
+
 def _is_import_thunk(bv, func, SymbolType) -> bool:
     """True if `func` is an imported-API stub rather than real code.
 
-    Detected two ways (either is sufficient):
-      1. The function's start carries an import symbol — BN names the thunk
-         after the API it forwards to (ImportedFunctionSymbol /
-         ImportAddressSymbol at func.start).
-      2. The function has the symbol-type marker BN uses for import stubs.
+    Detected by the symbol at the function's start: BN names the thunk after
+    the API it forwards to (ImportedFunctionSymbol / ImportAddressSymbol).
 
     Import thunks are IAT plumbing; their single forwarding jump must not be
     enumerated as a genuine API call site.
+
+    `Function.is_thunk` is deliberately NOT consulted. Its BN docstring reads
+    "Returns True if the function starts with a Tailcall", which is a different
+    predicate from "is an import stub": a control-flow-flattened entry, a
+    hot-patch stub, an /INCREMENTAL link chain or a jmp-first obfuscated
+    dispatcher all start with a tail call and are all real code. Treating that
+    as an import marker discarded every call site inside such a function, and
+    the structural single-jump case is already covered conservatively by
+    `_is_forwarder_thunk`, which requires one instruction, one basic block and
+    a reference at the function's start.
     """
     sym = bv.get_symbol_at(func.start)
-    if sym is not None and sym.type in (
+    return sym is not None and sym.type in (
         SymbolType.ImportedFunctionSymbol,
         SymbolType.ImportAddressSymbol,
-    ):
-        return True
-
-    # Some BN versions expose a dedicated flag for import stubs; use it if
-    # present without hard-depending on it.
-    if getattr(func, "is_thunk", False):
-        return True
-
-    return False
+    )
 
 
 def _string_arg_if_getprocaddress(bv, insn, gpa_addrs) -> Optional[str]:
