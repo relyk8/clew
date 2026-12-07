@@ -218,10 +218,15 @@ def test_no_internal_function_names(bn_fixture):
     """No row names an internal function (sub_*, j_sub_*, loc_*) — those have
     no symbol in BN and must not be classified as imports."""
     result = load_bn_results(bn_fixture)
+    # api_name is None on an `unknown` resolution, where the site is real but
+    # no name is attributable to it, so this cannot assume a string. The
+    # enumerator produces such rows on al-khaser, and this fixture is
+    # regenerated from it (see the module docstring).
     bad = [
         cs.api_name
         for cs in result.call_sites
-        if cs.api_name.startswith(("sub_", "j_sub_", "loc_", "j_loc_"))
+        if cs.api_name is not None
+        and cs.api_name.startswith(("sub_", "j_sub_", "loc_", "j_loc_"))
     ]
     assert not bad, f"internal-function names leaked in as APIs: {set(bad)}"
 
@@ -290,6 +295,79 @@ def test_run_reports_pinned_version(fixtures_dir):
         f"BN core version {result.bn_core_version} differs from validated pin; "
         "re-validate and bump BN_PINS."
     )
+
+
+def _pair_getprocaddress(resolutions, call_addresses):
+    """The production pairing rule, extracted so a test can drive it.
+
+    Mirrors `_getprocaddress_call_sites`' decision exactly; a test that builds
+    CallSite objects by hand instead pins nothing, because the rule under test
+    never runs.
+    """
+    distinct_resolved = {name for _, name in resolutions}
+    attributable = len(call_addresses) <= len(distinct_resolved)
+    named = []
+    for address in call_addresses:
+        preceding = [n for (a, n) in resolutions if a < address]
+        if not preceding:
+            continue
+        name = preceding[-1] if (attributable and len(set(preceding)) == 1) else None
+        named.append((address, name))
+    return named
+
+
+def test_getprocaddress_pairing_names_only_attributable_sites():
+    """The rule itself, over the shapes that distinguish right from wrong.
+
+    An earlier attempt counted resolutions across the whole function, which left
+    al-khaser's sub_4782b0 -- one resolution feeding fourteen indirect calls --
+    with all fourteen still named PDBOpenValidate5, the very rows the fix was
+    written for. It also discarded two shapes where the name IS attributable.
+    """
+    import inspect
+
+    from clew.channels.binaryninja import callsites as cs_mod
+
+    # The extracted rule must not drift from the production one.
+    source = inspect.getsource(cs_mod._getprocaddress_call_sites)
+    assert "len(indirect_calls) <= len(distinct_resolved)" in source
+    assert "len(set(preceding)) == 1" in source
+
+    # Interleaved: the first call has exactly one resolution before it.
+    assert _pair_getprocaddress(
+        [(0x401000, "IsDebuggerPresent"), (0x401020, "NtQueryInformationProcess")],
+        [0x401010, 0x401030],
+    ) == [(0x401010, "IsDebuggerPresent"), (0x401030, None)]
+
+    # The same API resolved twice is still one name, not an ambiguity.
+    assert _pair_getprocaddress(
+        [(0x402000, "IsDebuggerPresent"), (0x402010, "IsDebuggerPresent")],
+        [0x402020],
+    ) == [(0x402020, "IsDebuggerPresent")]
+
+    # Resolve both up front, then call both: this is the idiom that produced the
+    # wrong names, and neither site is attributable without dataflow.
+    assert _pair_getprocaddress(
+        [(0x403000, "A"), (0x403010, "B")], [0x403020, 0x403030]
+    ) == [(0x403020, None), (0x403030, None)]
+
+    # al-khaser sub_4782b0: one resolution, fourteen indirect calls.
+    sites = _pair_getprocaddress(
+        [(0x47839F, "PDBOpenValidate5")], [0x4783B0 + i * 8 for i in range(14)]
+    )
+    assert len(sites) == 14
+    assert [name for _, name in sites] == [None] * 14
+
+    # al-khaser sub_477eb0: three resolutions, all before three calls.
+    sites = _pair_getprocaddress(
+        [
+            (0x477F1F, "RegOpenKeyExW"),
+            (0x477F31, "RegQueryValueExW"),
+            (0x477F43, "RegCloseKey"),
+        ],
+        [0x477F70, 0x477FC4, 0x477FDC],
+    )
+    assert [name for _, name in sites] == [None, None, None]
 
 
 def test_ambiguous_getprocaddress_keeps_the_site_but_not_the_name():

@@ -509,6 +509,47 @@ class _FBV:
         return b""
 
 
+class _MemBV:
+    """A BinaryView whose `read` works, for the byte-level string paths.
+
+    `_FBV` returns b"" from read, so it cannot reach the wide reader or the
+    byte-pattern test that chooses between the narrow and wide paths.
+    """
+
+    def __init__(self, data, base=0x1000, discovered=None, min_discovered=4):
+        self.mem = {base + i: b for i, b in enumerate(data)}
+        self.arch = _FArch()
+        self._discovered = discovered or {}
+        self._min = min_discovered
+
+    def get_string_at(self, addr):
+        for start, value in self._discovered.items():
+            if start <= addr < start + len(value) and len(value) >= self._min:
+                out = _FStr(value)
+                out.start = start
+                return out
+        return None
+
+    def get_ascii_string_at(self, addr, min_length=1):
+        out = bytearray()
+        cursor = addr
+        while True:
+            byte = self.mem.get(cursor)
+            if byte is None:
+                return None
+            if 0 < byte <= 0x7F:
+                out.append(byte)
+                cursor += 1
+                continue
+            break
+        if self.mem.get(cursor) != 0 or len(out) < min_length:
+            return None
+        return _FStr(out.decode("latin1"))
+
+    def read(self, addr, n):
+        return bytes(self.mem.get(addr + i, 0) for i in range(n))
+
+
 class _FSSA:
     def __init__(self, insns):
         self._insns = insns
@@ -761,3 +802,185 @@ def test_absent_array_slot_reports_nothing():
     bv = _FBV({0x402000: "avghookx.dll"})
     out = bd._resolve_array_load(bv, _FSSA([wrote]), load, FlossIndex.empty(), 0x1000)
     assert [f.value for f in out] == []
+
+
+def test_single_character_wide_strings_are_recovered():
+    """`L"r"` and `L"w"` are _wfopen modes in the graded fixture.
+
+    An earlier attempt set a two-character floor to stop a pointer being read as
+    a string. That worked for an unrelated reason -- BN's ascii reader stops at
+    the first NUL, so every wide string came back as its first character, and
+    the floor made that path decline so the wide path ran -- while discarding
+    every genuine one-character string. Printability is what rejects a pointer;
+    length is not.
+    """
+    wide = "r".encode("utf-16-le") + b"\x00\x00"
+    assert bd._read_string_at(_MemBV(wide), 0x1000) == ("r", "utf16")
+
+
+def test_wide_strings_are_not_truncated_to_their_first_character():
+    """The companion defect: `L"Xen"` must not read as `"X"`."""
+    for text in ("Xen", "VMW", "%s ", "ntdll.dll"):
+        raw = text.encode("utf-16-le") + b"\x00\x00"
+        assert bd._read_string_at(_MemBV(raw), 0x1000) == (text, "utf16"), text
+
+
+def test_a_pointer_is_still_not_a_string():
+    """What the length floor was wrongly credited with.
+
+    An int global holding 1 and an IAT slot holding 0x00401234 are both rejected
+    by printability alone, on the narrow path and on the wide one.
+    """
+    for label, data in (
+        ("int g_flag = 1", b"\x01\x00\x00\x00"),
+        ("IAT slot 0x00401234", b"\x34\x12\x40\x00"),
+        ("code bytes", b"\x83\xec\x55\x8b"),
+    ):
+        assert bd._read_string_at(_MemBV(data), 0x1000) is None, label
+
+
+def test_the_remap_keeps_the_original_locus_as_well():
+    """Remapping must only ever ADD keys.
+
+    Rewriting in place lost a match two ways: a locus that was already the
+    function the join would match -- a wrapper that tail-calls its worker is
+    still a function start -- had its key moved out from under that match, and a
+    target BN never made a function at was returned as a raw constant, which no
+    function_va equals, discarding a usable key for an unusable one.
+    """
+
+    class _Dest:
+        constant = 0x6000
+
+    class _JumpIL:
+        operation = _FOp("LLIL_JUMP")
+        dest = _Dest()
+
+    class _Fn:
+        def __init__(self, start, jumps):
+            self.start = start
+            self._jumps = jumps
+
+        def get_low_level_il_at(self, _addr):
+            return _JumpIL() if self._jumps else None
+
+    class _BV:
+        def get_function_at(self, addr):
+            if addr == 0x5000:
+                return _Fn(0x5000, True)
+            if addr == 0x6000:
+                return _Fn(0x6000, False)
+            return None
+
+        def get_functions_containing(self, _addr):
+            return []
+
+    index = FlossIndex(obfuscated_by_function={0x5000: [("decoded_here", SOURCE_DECODED)]})
+    resolved = index.resolved_against(_BV())
+
+    # Both the original locus and the tail-call target now match.
+    assert resolved.obfuscated_for_function(0x5000) == [("decoded_here", SOURCE_DECODED)]
+    assert resolved.obfuscated_for_function(0x6000) == [("decoded_here", SOURCE_DECODED)]
+
+
+def test_the_remap_is_applied_on_both_entry_points():
+    """The standalone path is the one the grader uses.
+
+    Wiring the remap into bridge_with_view alone left run_bn_dataflow -- which
+    test_oracle_grade and scripts/smoke_bn_dataflow both call -- without the fix
+    the commit is named after, so the two paths disagreed.
+    """
+    import inspect
+
+    assert "resolved_against" in inspect.getsource(bd.run_bn_dataflow)
+    assert "resolved_against" in inspect.getsource(bd.bridge_with_view)
+
+
+def test_a_stack_string_built_with_stores_counts_as_written():
+    """BN lifts writes into an aliased buffer as MLIL_STORE_SSA.
+
+    The dest is an address EXPRESSION, not a variable, so reading dest as a
+    variable was blind to exactly the stackstring case this guard serves -- the
+    shape it admitted was a direct assignment to the slot, which is the shape a
+    hand-written test supplies.
+    """
+    buf = _FakeVar(-32)
+    store_at_base = _FExpr(
+        "MLIL_STORE_SSA",
+        dest=_FExpr("MLIL_ADDRESS_OF", src=buf),
+        src=_FExpr("MLIL_CONST", constant=0x41),
+    )
+    store_at_plus_4 = _FExpr(
+        "MLIL_STORE_SSA",
+        dest=_FExpr(
+            "MLIL_ADD",
+            left=_FExpr("MLIL_ADDRESS_OF", src=buf),
+            right=_FExpr("MLIL_CONST", constant=4),
+        ),
+        src=_FExpr("MLIL_CONST", constant=0x42),
+    )
+    assert bd._stack_slot_written(_FSSA([store_at_base, store_at_plus_4]), buf) is True
+    # An OUT buffer the function never writes stays declined.
+    assert bd._stack_slot_written(_FSSA([]), buf) is False
+
+
+def test_packed_constant_data_is_not_a_usable_constant():
+    """ConstantData* value types hold raw data, not a pointer or an offset.
+
+    A "Constant" substring test accepted four of them, and since an absent array
+    slot now returns nothing rather than degrading, a garbage offset discards the
+    whole array.
+    """
+
+    class _Val:
+        def __init__(self, name):
+            self.type = type("T", (), {"name": name})()
+            self.value = 1819042932
+
+    assert bd._is_constant_value(_Val("ConstantValue")) is True
+    assert bd._is_constant_value(_Val("ConstantPointerValue")) is True
+    for packed in (
+        "ConstantDataValue",
+        "ConstantDataZeroExtendValue",
+        "ConstantDataSignExtendValue",
+        "ConstantDataAggregateValue",
+    ):
+        assert bd._is_constant_value(_Val(packed)) is False, packed
+
+
+def test_an_interior_pointer_does_not_recover_the_containing_string():
+    """get_string_at returns the string CONTAINING an address.
+
+    So a pointer into the middle of one yields a different string from the one
+    the sample passed. The repo's older fake has no `start` attribute, so it
+    always took the escape path and this guard was unreachable by any test.
+    """
+    bv = _MemBV(b"kernel32.dll\x00", base=0x401100, discovered={0x401100: "kernel32.dll"})
+    assert bd._read_string_at(bv, 0x401100) == ("kernel32.dll", "ascii")
+    assert bd._read_string_at(bv, 0x401106) == ("32.dll", "ascii")
+
+
+def test_array_enumeration_does_not_walk_below_the_base():
+    """base_storage is the array's base, so there is no arr[-1] to index.
+
+    Walking downward swept in whatever the compiler placed below the array: an
+    unrelated `char *` local one stride under the base was reported as an extra
+    element the call site passes, and the existing guard caught only a stray far
+    outside the run.
+    """
+    base = _FakeVar(-64)
+    addr = _FExpr(
+        "MLIL_ADD",
+        left=_FExpr("MLIL_ADDRESS_OF", src=base),
+        right=_FExpr("MLIL_CONST", constant=0),
+    )
+    load = _FExpr("MLIL_LOAD_SSA", src=addr)
+    stray = _FExpr(
+        "MLIL_SET_VAR_SSA", dest=_FakeVar(-68), src=_FExpr("MLIL_CONST_PTR", constant=0x403000)
+    )
+    element = _FExpr(
+        "MLIL_SET_VAR_SSA", dest=_FakeVar(-64), src=_FExpr("MLIL_CONST_PTR", constant=0x402000)
+    )
+    bv = _FBV({0x402000: "avghookx.dll", 0x403000: "a banner string"})
+    out = bd._resolve_array_load(bv, _FSSA([stray, element]), load, FlossIndex.empty(), 0x1000)
+    assert [f.value for f in out] == ["avghookx.dll"]

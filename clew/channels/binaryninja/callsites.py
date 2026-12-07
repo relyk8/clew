@@ -424,8 +424,10 @@ def _import_symbols(bv, SymbolType) -> list:
 def _classify_import_symbol(sym, SymbolType):
     """Return (api_name, resolution, ordinal|None) for an import symbol.
 
-    Strips BN's IAT decorations from the name. Detects ordinal imports
-    (no usable name, ordinal present)."""
+    Strips BN's IAT decorations from the name. Detects ordinal imports as "BN
+    produced no usable name and an ordinal is present", which is the only signal
+    available here: `sym.ordinal` alone does not distinguish a binding from a
+    hint. See the comment at the return for what was measured."""
     raw = sym.name or ""
     clean = _clean_symbol_name(raw)
     ordinal = getattr(sym, "ordinal", 0) or None
@@ -443,20 +445,26 @@ def _classify_import_symbol(sym, SymbolType):
     ):
         return ("", RESOLUTION_IMPORT, None)
 
-    # The ordinal is carried whatever the resolution, because it is a fact about
-    # how the import was bound and not a consequence of the name being absent.
-    # Deciding from the name alone discarded it for every import BN managed to
-    # name, and BN resolves well-known ordinal imports to names (ws2_32,
-    # oleaut32), so an import-by-ordinal sample -- a deliberate static-detection
-    # evasion -- was recorded as a by-name import with the ordinal destroyed.
+    # `ordinal` is populated only on an ordinal resolution, and deliberately so.
     #
-    # `resolution` still follows the name, because that is what a consumer uses
-    # to decide whether it has a name to match on, and nothing here can see the
-    # PE import entry to know whether a name hint was present.
-    if not clean or clean.lower().startswith("ordinal"):
+    # An earlier attempt carried it on both branches, reasoning that the number
+    # is a fact about how the import was bound. That was wrong about what BN
+    # reports: for an IMAGE_IMPORT_BY_NAME entry `Symbol.ordinal` is the PE
+    # **Hint** field, a loader lookup optimisation the loader may ignore, not an
+    # ordinal binding. Measured on al-khaser: 597 of 597 import symbols carry a
+    # non-zero `sym.ordinal` while the PE holds 284 by-name imports against 17
+    # by-ordinal, and `LookupPrivilegeValueW` reports 431, which is its hint.
+    #
+    # Carrying it everywhere therefore stamped a meaningless number on every row
+    # AND destroyed the discriminator it was meant to preserve: presence of
+    # `ordinal` stops implying a by-ordinal import, so the static-detection
+    # evasion it was supposed to expose becomes invisible. Distinguishing a real
+    # ordinal binding needs the PE import descriptor, which this pass does not
+    # read.
+    if ordinal is not None and (not clean or clean.lower().startswith("ordinal")):
         return (clean or f"ordinal_{ordinal}", RESOLUTION_ORDINAL, ordinal)
 
-    return (clean, RESOLUTION_IMPORT, ordinal)
+    return (clean, RESOLUTION_IMPORT, None)
 
 
 def _getprocaddress_call_sites(bv, MediumLevelILOperation, SymbolType) -> list:
@@ -533,19 +541,39 @@ def _getprocaddress_call_sites(bv, MediumLevelILOperation, SymbolType) -> list:
         # Channel 3 reads the API off the running process, so recording it as
         # `unknown` keeps it available to the runtime channel while
         # schema_emittable drops it from the static record.
-        unique = len(gpa_names) == 1
+        #
+        # Two conditions, because one is not enough and an earlier attempt used
+        # only a count of resolutions in the whole function:
+        #
+        # Per site, exactly one DISTINCT name must precede it. Counting
+        # occurrences instead discarded a function that resolves the same API
+        # twice -- `if (!p) p = GetProcAddress(...)` in two branches, or a retry
+        # -- where the name is unambiguous. Counting across the whole function
+        # instead of per site discarded the first call of an interleaved
+        # resolve/call/resolve/call sequence, where only one resolution precedes
+        # it.
+        #
+        # And the function must not make more indirect calls than it resolves
+        # pointers. That is what catches al-khaser's sub_4782b0: one resolution
+        # feeding fourteen indirect calls, which a per-site distinct-name test
+        # alone would name all fourteen of. More calls than pointers means at
+        # least some of those calls are not the resolved pointer -- one
+        # resolution and fourteen dispatches is a vtable, not fourteen calls to
+        # PDBOpenValidate5 -- and nothing here traces which is which.
+        distinct_resolved = {n for _, n in gpa_names}
+        attributable = len(indirect_calls) <= len(distinct_resolved)
         for call in indirect_calls:
             preceding = [n for (a, n) in gpa_names if a < call.address]
             if not preceding:
                 continue
-            api_name = preceding[-1] if unique else None
+            api_name = preceding[-1] if (attributable and len(set(preceding)) == 1) else None
             sites.append(
                 CallSite(
                     api_name=api_name,
                     call_site_va=call.address,
                     function_va=func.start,
                     api_resolution=(
-                        RESOLUTION_GETPROCADDRESS if unique else RESOLUTION_UNKNOWN
+                        RESOLUTION_GETPROCADDRESS if api_name else RESOLUTION_UNKNOWN
                     ),
                     calling_convention=_calling_convention_name(func),
                     ordinal=None,

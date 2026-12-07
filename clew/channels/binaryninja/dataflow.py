@@ -124,6 +124,7 @@ MAX_ARRAY_ELEMENTS = 256
 _CONST_OPS = frozenset({"MLIL_CONST_PTR", "MLIL_CONST", "MLIL_IMPORT"})
 _SET_OPS = frozenset({"MLIL_SET_VAR_SSA", "MLIL_SET_VAR_ALIASED", "MLIL_SET_VAR"})
 _LOAD_OPS = frozenset({"MLIL_LOAD_SSA", "MLIL_LOAD"})
+_STORE_OPS = frozenset({"MLIL_STORE_SSA", "MLIL_STORE", "MLIL_STORE_STRUCT_SSA"})
 
 
 class _Finding(NamedTuple):
@@ -284,9 +285,43 @@ class FlossIndex:
             return self
         remapped: dict[int, list] = {}
         for locus, entries in self.obfuscated_by_function.items():
+            # The original key is ALWAYS kept, and a resolved target is an
+            # ADDITIONAL key. Rewriting in place could lose a match two ways,
+            # and "this can only add matches" was false until both were closed:
+            #
+            # A locus that is already the function the join would match -- a
+            # wrapper that tail-calls its worker is still a BN function start --
+            # had its key moved out from under that match.
+            #
+            # And a target BN never made a function at is returned as a raw
+            # constant, which no `function_va` equals, so the original key was
+            # discarded for one that can never hit. Measured: 1 of al-khaser's 9
+            # loci resolves to no function at all.
+            remapped.setdefault(locus, []).extend(entries)
             target = _thunk_target(bv, locus)
-            remapped.setdefault(target if target is not None else locus, []).extend(entries)
-        return FlossIndex(static_values=self.static_values, obfuscated_by_function=remapped)
+            if target is not None and target != locus:
+                remapped.setdefault(target, []).extend(entries)
+
+        # Deduplicated by value, so the same string arriving through both the
+        # thunk and its target stays ONE candidate rather than looking like two
+        # and tripping the exactly-one rule.
+        #
+        # Genuinely DIFFERENT strings landing on one function stay several, and
+        # `_match_obfuscated` then declines. That is not a lost match but the
+        # rule working on better information: the remap has shown that two FLOSS
+        # reports belong to one function, so the function really does have two
+        # obfuscated strings and naming either would be the guess this module
+        # exists not to make.
+        deduped: dict[int, list] = {}
+        for key, entries in remapped.items():
+            seen: set = set()
+            unique = []
+            for entry in entries:
+                if entry not in seen:
+                    seen.add(entry)
+                    unique.append(entry)
+            deduped[key] = unique
+        return FlossIndex(static_values=self.static_values, obfuscated_by_function=deduped)
 
     # dict round-trip for the intermediate JSON / offline tests
     def to_dict(self) -> dict:
@@ -641,7 +676,8 @@ def run_bn_dataflow(
         if bv is None:
             raise BNAnalysisError(f"BN returned no view for {sample}")
         bv.update_analysis_and_wait()
-        bridged = _bridge(bv, call_sites, floss_index or FlossIndex.empty(), MediumLevelILOperation)
+        floss = (floss_index or FlossIndex.empty()).resolved_against(bv)
+        bridged = _bridge(bv, call_sites, floss, MediumLevelILOperation)
         return BNDataflow(
             sample_path=str(sample),
             sample_sha256=call_sites.sample_sha256,
@@ -714,14 +750,21 @@ def _bridge_call_site(bv, cs: CallSite, floss: FlossIndex, MLILOps) -> list[Brid
     if not params:
         return [_unresolved(cs, parameter_index=-1)]
 
-    # On the UNTYPED forms `params` holds SSA variables rather than expressions,
-    # because BN has no prototype to shape the arguments with. Those are exactly
-    # the indirect and GetProcAddress-resolved calls, so leaving them unhandled
-    # lost the arguments precisely where the interesting evasion sits. Wrap each
-    # variable in the MLIL_VAR_SSA shape the resolver already walks.
-    call_op = getattr(getattr(call, "operation", None), "name", "")
-    if call_op.endswith("UNTYPED_SSA"):
-        params = [_SSAVarRef(v, getattr(call, "address", cs.call_site_va)) for v in params]
+    # No special handling for the UNTYPED call forms, deliberately.
+    #
+    # An earlier attempt wrapped their params as MLIL_VAR_SSA expressions on the
+    # premise that `params` holds SSA variables there. BN's own annotation says
+    # `List[SSAVariable]`, but `MediumLevelILCallParamSsa.src` is implemented as
+    # `self._get_expr_list(1, 2)`, so it yields EXPRESSIONS, which already carry
+    # `.operation` for the resolver to dispatch on. The wrap therefore fed
+    # `get_ssa_var_definition` a non-variable, which raises ValueError, escaping
+    # to the blanket handler below and collapsing the ENTIRE call site to one
+    # unresolved row -- losing every other parameter with it. It also hid the
+    # constant-folding fast path, since the wrapper has no `.value`.
+    #
+    # Measured on al-khaser: all 74 MLIL_*_UNTYPED_SSA instructions have empty
+    # params, so the case the wrap was written for does not arise there and the
+    # code was dead until the moment it became destructive.
 
     results: list[BridgedCallSite] = []
     for idx, param in enumerate(params):
@@ -793,25 +836,6 @@ def _call_ops(MLILOps) -> set:
         "MLIL_SYSCALL_UNTYPED_SSA",
     )
     return {getattr(MLILOps, n) for n in names if hasattr(MLILOps, n)}
-
-
-class _SSAVarRef:
-    """An SSA variable presented as the MLIL_VAR_SSA expression `_resolve` walks.
-
-    The UNTYPED call forms expose `params` as SSA variables, not expressions, so
-    there is nothing with an `.operation` for the resolver to dispatch on. This
-    supplies the one shape it needs rather than teaching every branch about a
-    second argument representation.
-    """
-
-    class _Op:
-        name = "MLIL_VAR_SSA"
-
-    operation = _Op()
-
-    def __init__(self, var, address):
-        self.src = var
-        self.address = address
 
 
 def _trace_arg(bv, ssa, expr, floss: FlossIndex, function_va: int, MLILOps):
@@ -1138,7 +1162,14 @@ def _is_constant_value(val) -> bool:
     if t is None:
         return False
     name = getattr(t, "name", None) or str(t)
-    return "Constant" in name
+    # Exact names, not a "Constant" substring. RegisterValueType also has
+    # ConstantDataValue, ConstantDataZeroExtendValue, ConstantDataSignExtendValue
+    # and ConstantDataAggregateValue, whose `.value` is raw packed data rather
+    # than a pointer or an offset -- a ConstantDataValue index read as an offset
+    # of 1819042932 -- and since an absent array slot now returns nothing, a
+    # garbage offset discards the whole array instead of degrading. None occur in
+    # the graded fixture, so this is closing a latent hole rather than a live one.
+    return name in ("ConstantValue", "ConstantPointerValue")
 
 
 def _const_offset(offset_expr):
@@ -1184,6 +1215,15 @@ def _stack_slot_written(ssa, var) -> bool:
     A buffer FLOSS decoded a string into was written by the sample's own code,
     so the absence of any write is evidence the slot is an output the API fills
     rather than an input the sample prepared.
+
+    Known limitation: a buffer a DECODING ROUTINE filled inter-procedurally has
+    no write in the calling function at all, so this declines FLOSS's `decoded`
+    category by construction. Covering it means treating "the address was passed
+    to an earlier call here" as preparation, which also admits an OUT buffer
+    used twice, and no call site in the graded fixture reaches this branch
+    (measured: 0 MLIL_ADDRESS_OF arguments across all 884), so there is nothing
+    to calibrate a second heuristic against. Declining is the direction that
+    does not fabricate.
     """
     storage = _var_storage(var)
     if storage is None:
@@ -1191,10 +1231,22 @@ def _stack_slot_written(ssa, var) -> bool:
     try:
         for block in ssa:
             for insn in block:
-                if getattr(getattr(insn, "operation", None), "name", "") not in _SET_OPS:
+                opname = getattr(getattr(insn, "operation", None), "name", "")
+                if opname in _SET_OPS:
+                    if _var_storage(getattr(insn, "dest", None)) == storage:
+                        return True
                     continue
-                if _var_storage(getattr(insn, "dest", None)) == storage:
-                    return True
+                # A store THROUGH the address, which is how a stack string is
+                # built. Once `&buf` is taken, BN lifts writes into the buffer
+                # as MLIL_STORE_SSA with an address EXPRESSION as dest, not a
+                # variable, so a test that only reads `dest` as a variable was
+                # blind to exactly the stackstring and decoded cases this guard
+                # serves -- the shape it admitted was a direct assignment to the
+                # slot, which is the shape a hand-written test supplies.
+                if opname in _STORE_OPS:
+                    base, _offset = _split_base_index(getattr(insn, "dest", None))
+                    if base is not None and _var_storage(base) == storage:
+                        return True
     except Exception:  # noqa: BLE001 - an unwalkable IL cannot show a write
         return False
     return False
@@ -1260,56 +1312,16 @@ def _ssa_def(ssa, var):
 
 
 # A recovered string is fed to a sample as the value an API returned, so a wrong
-# one is worse than none.
-#
-# Deliberately 2 rather than BN's analysis default of 4: drive roots are the
-# shortest strings an environment check passes (`"C:\\"` is three characters,
-# `"A:\\"` likewise) and a floor of 4 would discard them. The guard against a
-# single stray byte is the printability check at each use, not the length alone.
-MIN_RECOVERED_STRING = 2
+# one is worse than none. The guard against a stray byte is PRINTABILITY, not
+# length: `"\x01"` from an int global and `"4\x12@"` from an IAT slot are both
+# rejected by isprintable() alone, so a length floor buys nothing there and
+# costs every one-character string -- `L"r"` and `L"w"` are _wfopen modes in the
+# graded fixture, and single digits and spaces appear beside real values.
+MIN_RECOVERED_STRING = 1
 
 
-def _read_string_at(bv, addr):
-    """(value, 'ascii'|'utf16') for a string STARTING at addr, else None.
-
-    Tries BN's string reference first, which respects its analysis, then a
-    direct ascii read, then a wide read.
-
-    `get_string_at` returns the discovered string that CONTAINS addr, measured
-    from that string's own start, so a pointer into the middle of one yields a
-    different string from the one the sample passed: with `"kernel32.dll"`
-    discovered at 0x401100, querying 0x401106 returns `"kernel32.dll"` where the
-    argument means `"32.dll"`. Only a reference beginning exactly at addr is
-    accepted.
-    """
-    try:
-        ref = bv.get_string_at(addr)
-    except Exception:  # noqa: BLE001
-        ref = None
-    if ref is not None and getattr(ref, "value", None):
-        # `start` is absent on an older BN; without it the extent cannot be
-        # checked, so the reference is used as before rather than discarded.
-        start = getattr(ref, "start", None)
-        if start is None or start == addr:
-            return (ref.value, "ascii")
-
-    try:
-        # min_length, not 1. BN counts bytes while 0 < c <= 0x7f and accepts at
-        # the terminator, so min_length=1 matches any single printable byte
-        # followed by a zero: a pointer to `int g_flag = 1` comes back as the
-        # string "\x01", and an IAT slot holding 0x00401234 as "4\x12@". Both
-        # then reach a candidate as a recovered static value.
-        a = bv.get_ascii_string_at(addr, min_length=MIN_RECOVERED_STRING)
-    except Exception:  # noqa: BLE001
-        a = None
-    if a is not None and getattr(a, "value", None):
-        # Printability is checked here and not only on the wide path. BN counts
-        # any byte in 0x01..0x7f, so an IAT slot holding 0x00401234 reads as
-        # "4\x12@": long enough to pass a length floor, and not a string.
-        if a.value.isprintable():
-            return (a.value, "ascii")
-
-    # Wide (UTF-16LE) fallback: read up to an ALIGNED NUL-NUL, decode leniently.
+def _read_wide_string_at(bv, addr):
+    """(value, 'utf16') for a NUL-NUL-terminated UTF-16LE string at addr, else None."""
     try:
         raw = bv.read(addr, 512)
     except Exception:  # noqa: BLE001
@@ -1346,6 +1358,67 @@ def _read_string_at(bv, addr):
                 # fabricated comparison value is worse than a missing one.
                 if decoded and all(0x20 <= ord(c) <= 0x7E for c in decoded):
                     return (decoded, "utf16")
+    return None
+
+
+def _read_string_at(bv, addr):
+    """(value, 'ascii'|'utf16') for a string STARTING at addr, else None.
+
+    Tries BN's string reference first, which respects its analysis, then a
+    direct ascii read, then a wide read.
+
+    `get_string_at` returns the discovered string that CONTAINS addr, measured
+    from that string's own start, so a pointer into the middle of one yields a
+    different string from the one the sample passed: with `"kernel32.dll"`
+    discovered at 0x401100, querying 0x401106 returns `"kernel32.dll"` where the
+    argument means `"32.dll"`. Only a reference beginning exactly at addr is
+    accepted.
+    """
+    try:
+        ref = bv.get_string_at(addr)
+    except Exception:  # noqa: BLE001
+        ref = None
+    if ref is not None and getattr(ref, "value", None):
+        # `start` is absent on an older BN; without it the extent cannot be
+        # checked, so the reference is used as before rather than discarded.
+        start = getattr(ref, "start", None)
+        if start is None or start == addr:
+            return (ref.value, "ascii")
+
+    # Wide before narrow when the bytes look wide. BN's ascii reader stops at the
+    # first NUL, so on UTF-16LE text it returns just the first character:
+    # `L"Xen"` came back as `"X"`, `L"VMW"` as `"V"`, `L"%s "` as `"%"`. Ten such
+    # truncations were measured on the graded fixture. Raising the ascii floor
+    # hid them by making that path decline, which also discarded every genuine
+    # one-character string; testing the byte pattern fixes the truncation
+    # without that cost. A printable ASCII byte followed by a zero is the
+    # signature, and an ascii attempt still follows if the wide read declines.
+    looks_wide = False
+    try:
+        head = bv.read(addr, 2)
+        looks_wide = len(head) == 2 and head[1] == 0 and 0x20 <= head[0] <= 0x7E
+    except Exception:  # noqa: BLE001
+        looks_wide = False
+    if looks_wide:
+        wide = _read_wide_string_at(bv, addr)
+        if wide is not None:
+            return wide
+
+    try:
+        a = bv.get_ascii_string_at(addr, min_length=MIN_RECOVERED_STRING)
+    except Exception:  # noqa: BLE001
+        a = None
+    # Printability does the work a length floor cannot. BN counts any byte in
+    # 0x01..0x7f, so an IAT slot holding 0x00401234 reads as "4\x12@": long
+    # enough for any floor, and not a string. The cost is one real value in the
+    # graded fixture, a "\n\n" in .rdata that BN did not discover as a string,
+    # against 36 IAT slots and code-byte runs that printability rejects.
+    if a is not None and getattr(a, "value", None) and a.value.isprintable():
+        return (a.value, "ascii")
+
+    wide = _read_wide_string_at(bv, addr)
+    if wide is not None:
+        return wide
     return None
 
 
