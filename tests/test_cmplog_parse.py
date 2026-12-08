@@ -161,3 +161,32 @@ def test_parse_files_skips_one_bad_file(tmp_path):
     records = parse_cmplog_files([missing, good])
     assert len(records) == 1
     assert records[0].tid == 1
+
+
+def test_a_negative_cap_means_unlimited_in_both_cmplog_entry_points():
+    """`-1` must not discard every record, on either entry point.
+
+    The parsers test the cap for "unlimited", so a negative value was a limit
+    already exceeded and nothing survived; `-1` is the common spelling of "no
+    limit", and failing open is the safe direction for a value whose only job is
+    to bound memory. The drtrace half of this fix was pinned and the cmplog half
+    was not, so the pair was tested on one parser only.
+    """
+    from clew.channels.cape.cmplog_parse import parse_cmplog_files, parse_cmplog_lines
+
+    lines = [
+        f"T7 pc=0x40{i:04x} cmp src0=reg:eax=0x{i} src1=imm=0x1" for i in range(6)
+    ]
+    assert len(parse_cmplog_lines(lines, max_records=-1)) == 6
+    assert len(parse_cmplog_lines(lines, max_records=0)) == 6
+    assert len(parse_cmplog_lines(lines, max_records=3)) == 3
+
+    import tempfile
+    from pathlib import Path
+
+    directory = Path(tempfile.mkdtemp())
+    log = directory / "cmplog.1.1.log"
+    log.write_text("\n".join(lines) + "\n")
+    assert len(parse_cmplog_files([log], max_records=-1)) == 6
+    assert len(parse_cmplog_files([log], max_records=0)) == 6
+    assert len(parse_cmplog_files([log], max_records=3)) == 3

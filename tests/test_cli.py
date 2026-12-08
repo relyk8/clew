@@ -2090,3 +2090,56 @@ def test_the_dashboard_count_is_cached_per_directory_state(tmp_path):
         "T8 pc=0x402000 cmp seq=99 src0=reg:eax=0x1 src1=imm=0x1 jcc=jz\n"
     )
     assert client.count_cmplog_lines(1, storage_root=tmp_path) == 21
+
+
+def test_correlate_rejects_an_unreadable_record_without_a_traceback(tmp_path):
+    """`-r` pointed at a binary file must give a clean error.
+
+    UnicodeDecodeError is a ValueError and not a JSONDecodeError, so a binary
+    file -- the likeliest version of this mistake is pointing `-r` at the
+    sample -- still gave a bare traceback, while `_would_regress` 245 lines
+    earlier already caught (OSError, ValueError).
+    """
+    import logging
+    from types import SimpleNamespace
+
+    from clew import cli
+
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+
+    def correlate(record_path):
+        args = SimpleNamespace(
+            record=record_path, log_dir=str(log_dir), task=None, output=tmp_path / "o.json",
+            force=True, max_cmp_records=0, module_base=None,
+            storage_root=str(tmp_path), cape_url="x",
+        )
+        return cli._cmd_correlate(args)
+
+    binary = tmp_path / "sample.exe"
+    binary.write_bytes(b"MZ\x90\x00\x03\x00\x00\x00\xff\xfe\xfd\xfc")
+    text = tmp_path / "notes.txt"
+    text.write_text("this is not a record")
+    half = tmp_path / "half.json"
+    half.write_text('{"candidates": ')
+
+    with caplog_at_error(logging.getLogger("clew.cli")):
+        for path in (binary, text, half):
+            assert correlate(path) == 1, path
+
+
+def caplog_at_error(logger):
+    """Silence the expected error lines without a pytest fixture."""
+    import contextlib
+    import logging
+
+    @contextlib.contextmanager
+    def quiet():
+        previous = logger.level
+        logger.setLevel(logging.CRITICAL)
+        try:
+            yield
+        finally:
+            logger.setLevel(previous)
+
+    return quiet()

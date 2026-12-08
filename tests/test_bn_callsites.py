@@ -399,3 +399,201 @@ def test_ambiguous_getprocaddress_keeps_the_site_but_not_the_name():
     )
     assert unique.api_names() == {"GetTickCount"}
     assert len(unique.schema_emittable()) == 1
+
+
+class _FakeSymbolType:
+    """The two SymbolType members `_is_import_thunk` checks, plus a third."""
+
+    ImportedFunctionSymbol = "ImportedFunctionSymbol"
+    ImportAddressSymbol = "ImportAddressSymbol"
+    FunctionSymbol = "FunctionSymbol"
+
+
+def test_a_tailcall_first_function_is_not_an_import_thunk():
+    """`Function.is_thunk` means "starts with a Tailcall", not "is an import stub".
+
+    A control-flow-flattened entry, a hot-patch stub, an /INCREMENTAL link chain
+    and a jmp-first obfuscated dispatcher all start with a tail call and are all
+    real code, so consulting that flag discarded every call site inside such a
+    function. Measured on the real binary, removing it added 7 genuine call
+    sites. The symbol type is the predicate that actually detects an import, and
+    the structural single-jump case is covered by `_is_forwarder_thunk`.
+    """
+    from clew.channels.binaryninja.callsites import _is_import_thunk
+
+    class _Sym:
+        def __init__(self, type_):
+            self.type = type_
+
+    class _BV:
+        def __init__(self, sym):
+            self._sym = sym
+
+        def get_symbol_at(self, _addr):
+            return self._sym
+
+    class _Func:
+        start = 0x401000
+        is_thunk = True  # must NOT make this an import thunk
+
+    # Real code that happens to start with a tail call.
+    assert _is_import_thunk(_BV(None), _Func(), _FakeSymbolType) is False
+    assert (
+        _is_import_thunk(_BV(_Sym(_FakeSymbolType.FunctionSymbol)), _Func(), _FakeSymbolType)
+        is False
+    )
+    # A genuine import stub is still detected, by its symbol.
+    for kind in (
+        _FakeSymbolType.ImportedFunctionSymbol,
+        _FakeSymbolType.ImportAddressSymbol,
+    ):
+        assert _is_import_thunk(_BV(_Sym(kind)), _Func(), _FakeSymbolType) is True
+
+
+def test_the_collection_loop_drops_a_reference_that_does_not_call():
+    """The CALLER must act on the verdict, not just compute it.
+
+    Testing `_references_by_calling` alone left the wiring unpinned: deleting
+    the `continue` in `_collect_call_sites` kept the whole suite green. On the
+    real binary the one non-call reference is `mov eax, dword [0x4b724c]`
+    loading the IsDebuggerPresent pointer, which was emitted as a call site so
+    the bridge found no call there and the row told Channel 3 to instrument a
+    `mov`. Driven through the real collection loop with a fake view.
+    """
+    pytest.importorskip("binaryninja")
+
+    from binaryninja import SymbolType
+
+    from clew.channels.binaryninja.callsites import _collect_call_sites
+
+    class _Op:
+        def __init__(self, name):
+            self.name = name
+
+    class _IL:
+        def __init__(self, name):
+            self.operation = _Op(name)
+
+    class _Block:
+        instruction_count = 20
+        start = 0x401000
+        end = 0x401040
+
+    class _Caller:
+        """One function holding both a real call and a bare pointer load."""
+
+        start = 0x401000
+        basic_blocks = (_Block(),)
+
+        def get_low_level_il_at(self, address):
+            return _IL("LLIL_CALL" if address == 0x401010 else "LLIL_SET_REG")
+
+    class _Ref:
+        def __init__(self, address):
+            self.address = address
+            self.function = _Caller()
+
+    class _Sym:
+        def __init__(self):
+            self.name = "IsDebuggerPresent"
+            self.address = 0x4B724C
+            self.ordinal = 0
+            self.type = SymbolType.ImportAddressSymbol
+
+    class _BV:
+        def get_symbols_of_type(self, type_):
+            return [_Sym()] if type_ == SymbolType.ImportAddressSymbol else []
+
+        def get_code_refs(self, _address):
+            return [_Ref(0x401010), _Ref(0x454B49)]
+
+        def get_symbol_at(self, _address):
+            return None
+
+    sites = _collect_call_sites(_BV(), None)
+    addresses = {cs.call_site_va for cs in sites}
+    assert 0x401010 in addresses, "the real call must be kept"
+    assert 0x454B49 not in addresses, "the `mov` that merely names the IAT slot must be dropped"
+
+
+def test_a_reference_that_does_not_call_is_distinguished_from_unreadable_il():
+    """A code reference is any instruction naming the address, not a call.
+
+    On the real binary 888 of 889 import refs are calls or jumps and the one
+    exception is `mov eax, dword [0x4b724c]` loading the IsDebuggerPresent
+    pointer -- which was emitted as a call site, so the bridge found no call
+    there and the row told Channel 3 to instrument a `mov`. Unreadable IL must
+    fail OPEN, because losing a real call site is worse than admitting a stray.
+    """
+    from clew.channels.binaryninja.callsites import _references_by_calling
+
+    class _Op:
+        def __init__(self, name):
+            self.name = name
+
+    class _IL:
+        def __init__(self, name):
+            self.operation = _Op(name)
+
+    class _Func:
+        def __init__(self, il):
+            self._il = il
+
+        def get_low_level_il_at(self, _addr):
+            return self._il
+
+    class _Raises:
+        def get_low_level_il_at(self, _addr):
+            raise RuntimeError("no IL")
+
+    for name in ("LLIL_CALL", "LLIL_CALL_STACK_ADJUST", "LLIL_TAILCALL", "LLIL_JUMP"):
+        assert _references_by_calling(_Func(_IL(name)), 0x401000) is True, name
+    for name in ("LLIL_SET_REG", "LLIL_STORE", "LLIL_PUSH"):
+        assert _references_by_calling(_Func(_IL(name)), 0x401000) is False, name
+    # Fail open: None, not False, so the caller keeps the site.
+    assert _references_by_calling(_Func(None), 0x401000) is None
+    assert _references_by_calling(_Raises(), 0x401000) is None
+
+
+def test_the_ordinal_is_carried_only_on_an_ordinal_resolution():
+    """BN's `Symbol.ordinal` is the PE Hint for a by-name import.
+
+    Measured: 597 of 597 import symbols in al-khaser carry a non-zero ordinal
+    while the PE holds 284 by-name imports against 17 by-ordinal, and
+    LookupPrivilegeValueW reports 431, which is its hint. Carrying it on a named
+    import therefore stamps a meaningless number on every row AND destroys the
+    discriminator -- presence of `ordinal` stops implying a by-ordinal import.
+    """
+    from clew.channels.binaryninja.callsites import (
+        RESOLUTION_IMPORT,
+        RESOLUTION_ORDINAL,
+        _classify_import_symbol,
+    )
+
+    class _Sym:
+        def __init__(self, name, ordinal):
+            self.name = name
+            self.ordinal = ordinal
+
+    # A named import: the hint must not be recorded as an ordinal binding.
+    assert _classify_import_symbol(_Sym("LookupPrivilegeValueW", 431), _FakeSymbolType) == (
+        "LookupPrivilegeValueW",
+        RESOLUTION_IMPORT,
+        None,
+    )
+    assert _classify_import_symbol(_Sym("WSAStartup", 115), _FakeSymbolType) == (
+        "WSAStartup",
+        RESOLUTION_IMPORT,
+        None,
+    )
+    # No usable name: this IS the by-ordinal case, and the number is kept.
+    assert _classify_import_symbol(_Sym("", 115), _FakeSymbolType) == (
+        "ordinal_115",
+        RESOLUTION_ORDINAL,
+        115,
+    )
+    assert _classify_import_symbol(_Sym("ordinal_115", 115), _FakeSymbolType) == (
+        "ordinal_115",
+        RESOLUTION_ORDINAL,
+        115,
+    )

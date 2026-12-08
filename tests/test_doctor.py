@@ -366,3 +366,25 @@ def test_cape_storage_check_does_not_traceback_on_a_locked_task(tmp_path):
         assert check_cape_storage(str(tmp_path)).status == WARN
     finally:
         os.chmod(task, 0o755)
+
+
+def test_cape_storage_requires_traversal_not_just_read(tmp_path):
+    """Reading the root is not enough; a task subdirectory needs the x bit.
+
+    A root that is readable but not traversable reported ok while
+    `correlate --task` then failed, which is the two-components-disagree failure
+    doctor exists to prevent.
+    """
+    import os
+
+    from clew.doctor import OK, WARN, check_cape_storage
+
+    assert check_cape_storage(str(tmp_path)).status == OK
+
+    os.chmod(tmp_path, 0o444)  # readable, NOT traversable
+    try:
+        result = check_cape_storage(str(tmp_path))
+        assert result.status == WARN, result
+        assert "traversable" in result.detail, result.detail
+    finally:
+        os.chmod(tmp_path, 0o755)

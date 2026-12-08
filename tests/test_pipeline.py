@@ -626,3 +626,68 @@ def test_floss_resource_exhaustion_is_not_degraded(monkeypatch, tmp_path):
     monkeypatch.setattr(floss, "run_floss", exhaust_inside_the_converters)
     with pytest.raises(pipeline.FlossExhausted):
         pipeline._run_floss_stage(sample, "a" * 64, None, use_cache=False)
+
+
+def test_the_floss_cache_write_is_best_effort_for_every_failure(tmp_path, caplog):
+    """The docstring says best-effort, so the guard must be Exception.
+
+    The `floss.render.json` import and the render call both sat outside it and
+    the guard caught only OSError, so a moved module or an unserialisable result
+    failed the whole pipeline AFTER the expensive emulation had succeeded --
+    the one moment where discarding the run costs most.
+    """
+    import logging
+    from unittest import mock
+
+    from clew import pipeline
+
+    class _Result:
+        raw = object()  # not serialisable by any renderer
+
+    def unserialisable(_raw):
+        raise TypeError("not serialisable")
+
+    with (
+        mock.patch.dict(
+            "sys.modules",
+            {"floss.render.json": mock.MagicMock(render=unserialisable)},
+        ),
+        caplog.at_level(logging.WARNING, logger="clew.pipeline"),
+    ):
+        # Must return normally, not raise.
+        pipeline._floss_cache_write(_Result(), "a" * 64, None, tmp_path)
+
+    assert any("could not write FLOSS cache" in r.message for r in caplog.records), [
+        r.message for r in caplog.records
+    ]
+
+
+def test_refresh_under_no_cache_warns_that_it_does_nothing(tmp_path, caplog, monkeypatch):
+    """`--no-cache` disables the write too, so a refresh cannot overwrite.
+
+    It silently did nothing, and the "cache disabled -- running" line read as if
+    the request had been honoured. Deliberately a warning rather than mutually
+    exclusive flags: a batch script passing --no-cache always and --refresh
+    conditionally would hard-fail on an exclusion, and the defect was the silence.
+    """
+    import logging
+
+    from clew import pipeline
+    from clew.channels import floss
+
+    sample = tmp_path / "s.exe"
+    sample.write_bytes(b"MZ")
+
+    class _Empty:
+        def all_strings(self):
+            return []
+
+    monkeypatch.setattr(floss, "run_floss", lambda *_a, **_k: _Empty())
+    with caplog.at_level(logging.WARNING, logger="clew.pipeline"):
+        pipeline._run_floss_stage(
+            sample, "a" * 64, None, use_cache=False, refresh=True, cache_dir=tmp_path
+        )
+
+    assert any("no effect with --no-cache" in r.message for r in caplog.records), [
+        r.message for r in caplog.records
+    ]

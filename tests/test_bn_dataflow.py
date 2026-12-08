@@ -1176,3 +1176,62 @@ def test_the_constant_fast_path_does_not_truncate_the_dataflow_path():
     assert [f.value for f in found] == ["sbiedll.dll"]
     # The definition's own address must be in the path, not just the call site.
     assert 0x42F697 in path, [hex(p) for p in path]
+
+
+def test_a_phi_definition_is_handed_on_whole():
+    """On MLIL_VAR_PHI, `src` is a list of SSA variables, not an expression.
+
+    A list has no `.operation`, so passing it fell through to the unresolved
+    case and every control-flow-merged or loop-carried argument resolved to
+    nothing. The phi must be handed on whole so the phi branch can iterate it.
+    Shared by branches 4 and 5, because fixing branch 4 alone left a phi whose
+    incoming definition is itself a phi -- the ordinary loop shape -- unresolved.
+    """
+    incoming = [_FakeSSAVar(_FakeVar(-4)), _FakeSSAVar(_FakeVar(-8))]
+    phi = _FExpr("MLIL_VAR_PHI", src=incoming)
+    plain_src = _FExpr("MLIL_CONST_PTR", constant=0x402000)
+    plain = _FExpr("MLIL_SET_VAR_SSA", src=plain_src)
+
+    # A phi is returned whole; anything else yields its `src`.
+    assert bd._onward_from_definition(phi) is phi
+    assert bd._onward_from_definition(plain) is plain_src
+
+    # And end to end: a phi-of-phis resolves, where it used to return nothing.
+    class _Op:
+        def __init__(self, name):
+            self.name = name
+
+    class _E:
+        def __init__(self, op, **kw):
+            self.operation = _Op(op)
+            self.address = kw.pop("address", 0)
+            self.value = kw.pop("value", None)
+            for key, value in kw.items():
+                setattr(self, key, value)
+
+    class _SV:
+        def __init__(self, name):
+            self.name = name
+
+        def __hash__(self):
+            return hash(self.name)
+
+        def __eq__(self, other):
+            return isinstance(other, _SV) and other.name == self.name
+
+    top, mid, leaf = _SV("top"), _SV("mid"), _SV("leaf")
+    defs = {
+        "top": _E("MLIL_VAR_PHI", src=[mid]),
+        "mid": _E("MLIL_VAR_PHI", src=[leaf]),
+        "leaf": _E("MLIL_SET_VAR_SSA", src=_E("MLIL_CONST_PTR", constant=0x402000)),
+    }
+
+    class _SSA:
+        def get_ssa_var_definition(self, var):
+            return defs.get(getattr(var, "name", None))
+
+    bv = _FBV({0x402000: "sbiedll.dll"})
+    found = bd._resolve(
+        bv, _SSA(), _E("MLIL_VAR_SSA", src=top), FlossIndex.empty(), 0x1000, None, 0, [], set()
+    )
+    assert [f.value for f in found] == ["sbiedll.dll"]
