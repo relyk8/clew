@@ -984,3 +984,82 @@ def test_array_enumeration_does_not_walk_below_the_base():
     bv = _FBV({0x402000: "avghookx.dll", 0x403000: "a banner string"})
     out = bd._resolve_array_load(bv, _FSSA([stray, element]), load, FlossIndex.empty(), 0x1000)
     assert [f.value for f in out] == ["avghookx.dll"]
+
+
+def test_clearing_an_out_buffer_is_not_preparing_it():
+    """`buf[0] = 0` before an OUT parameter must not count as a write.
+
+    `WCHAR buf[MAX_PATH]; buf[0] = 0; GetModuleFileNameW(h, buf, MAX_PATH);` is
+    the ordinary way to use an output buffer, so counting a zeroing store turned
+    this guard's stated concession -- that it still admits a buffer the sample
+    pre-initialises -- from a shape a compiler rarely emits into one it emits
+    constantly. A decoded string is built from non-zero bytes.
+    """
+    buf = _FakeVar(-64)
+
+    def store(offset, value):
+        address = _FExpr("MLIL_ADDRESS_OF", src=buf)
+        if offset:
+            address = _FExpr(
+                "MLIL_ADD", left=address, right=_FExpr("MLIL_CONST", constant=offset)
+            )
+        return _FExpr("MLIL_STORE_SSA", dest=address, src=_FExpr("MLIL_CONST", constant=value))
+
+    assert bd._stack_slot_written(_FSSA([store(0, 0)]), buf) is False
+    assert bd._stack_slot_written(_FSSA([store(0, 0x53)]), buf) is True
+    assert bd._stack_slot_written(_FSSA([store(0, 0x53), store(1, 0x62)]), buf) is True
+    # A write below the base is not into this buffer; the offset used to be
+    # discarded entirely.
+    assert bd._stack_slot_written(_FSSA([store(-4, 0x41)]), buf) is False
+
+
+def test_one_string_under_two_floss_categories_stays_one_candidate():
+    """The case the remap's dedupe exists for.
+
+    Entries are (value, source) tuples, so deduplicating whole entries let the
+    same string reported at a thunk as a stackstring and at its target as
+    decoded survive as two candidates, which trips the exactly-one rule.
+    """
+
+    class _Dest:
+        constant = 0x2000
+
+    class _JumpIL:
+        operation = _FOp("LLIL_JUMP")
+        dest = _Dest()
+
+    class _Fn:
+        def __init__(self, start, jumps):
+            self.start = start
+            self._jumps = jumps
+
+        def get_low_level_il_at(self, _addr):
+            return _JumpIL() if self._jumps else None
+
+    class _BV:
+        def get_function_at(self, addr):
+            if addr == 0x1000:
+                return _Fn(0x1000, True)
+            if addr == 0x2000:
+                return _Fn(0x2000, False)
+            return None
+
+        def get_functions_containing(self, _addr):
+            return []
+
+    same = FlossIndex(
+        obfuscated_by_function={
+            0x1000: [("SbieDll.dll", SOURCE_STACKSTRING)],
+            0x2000: [("SbieDll.dll", SOURCE_DECODED)],
+        }
+    )
+    assert bd._match_obfuscated(0x2000, same.resolved_against(_BV())) is not None
+
+    # Genuinely different strings on one function stay an ambiguity.
+    different = FlossIndex(
+        obfuscated_by_function={
+            0x1000: [("A", SOURCE_STACKSTRING)],
+            0x2000: [("B", SOURCE_DECODED)],
+        }
+    )
+    assert bd._match_obfuscated(0x2000, different.resolved_against(_BV())) is None

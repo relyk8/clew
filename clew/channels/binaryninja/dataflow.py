@@ -317,8 +317,16 @@ class FlossIndex:
             seen: set = set()
             unique = []
             for entry in entries:
-                if entry not in seen:
-                    seen.add(entry)
+                # Keyed on the VALUE, not the (value, source) pair. Entries are
+                # tuples, so deduplicating whole entries missed the case this
+                # exists for: the same string reported at a thunk as a
+                # stackstring and at its target as decoded survived as two
+                # candidates and tripped the exactly-one rule. The value is what
+                # a consumer feeds the sample; the category is how FLOSS found
+                # it, and the first one wins since both name the same string.
+                value = entry[0] if isinstance(entry, tuple) and entry else entry
+                if value not in seen:
+                    seen.add(value)
                     unique.append(entry)
             deduped[key] = unique
         return FlossIndex(static_values=self.static_values, obfuscated_by_function=deduped)
@@ -1209,6 +1217,20 @@ def _var_storage(var):
     return getattr(inner, "storage", None)
 
 
+def _is_zero_store(src) -> bool:
+    """True when this store writes a constant zero.
+
+    Only a literal constant counts: a value this cannot read is not assumed to
+    be zero, so an unreadable store still counts as a write.
+    """
+    if src is None:
+        return False
+    opname = getattr(getattr(src, "operation", None), "name", "")
+    if opname not in _CONST_OPS:
+        return False
+    return getattr(src, "constant", None) == 0
+
+
 def _stack_slot_written(ssa, var) -> bool:
     """True if any instruction in the function assigns to `var`'s stack slot.
 
@@ -1244,9 +1266,27 @@ def _stack_slot_written(ssa, var) -> bool:
                 # serves -- the shape it admitted was a direct assignment to the
                 # slot, which is the shape a hand-written test supplies.
                 if opname in _STORE_OPS:
-                    base, _offset = _split_base_index(getattr(insn, "dest", None))
-                    if base is not None and _var_storage(base) == storage:
-                        return True
+                    base, offset_expr = _split_base_index(getattr(insn, "dest", None))
+                    if base is None or _var_storage(base) != storage:
+                        continue
+                    # A write BELOW the base is not into this buffer. The offset
+                    # was discarded entirely, so `*(&buf - 4) = 0` counted as
+                    # preparing buf.
+                    offset = _const_offset(offset_expr)
+                    if offset is not None and offset < 0:
+                        continue
+                    # A store of ZERO is clearing, not preparing.
+                    # `WCHAR buf[MAX_PATH]; buf[0] = 0; GetModuleFileNameW(h,
+                    # buf, MAX_PATH);` is the ordinary way to use an OUT buffer,
+                    # and counting it as a write turned this guard's stated
+                    # concession -- that it still admits a buffer the sample
+                    # pre-initialises -- from a shape a compiler rarely emits
+                    # into one it emits constantly. A decoded string is built
+                    # from non-zero bytes.
+                    src = getattr(insn, "src", None)
+                    if _is_zero_store(src):
+                        continue
+                    return True
     except Exception:  # noqa: BLE001 - an unwalkable IL cannot show a write
         return False
     return False
@@ -1363,6 +1403,12 @@ def _read_wide_string_at(bv, addr):
 
 def _read_string_at(bv, addr):
     """(value, 'ascii'|'utf16') for a string STARTING at addr, else None.
+
+    The second element is the path that read it, not a claim about the encoding
+    in the binary: a one-character ASCII string followed by a NUL is
+    byte-identical to a one-character wide string, so it comes back as "utf16".
+    No caller reads it -- every use takes `[0]` -- and it exists for debugging.
+    Anything that starts depending on it needs a real encoding test first.
 
     Tries BN's string reference first, which respects its analysis, then a
     direct ascii read, then a wide read.

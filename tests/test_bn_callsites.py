@@ -297,77 +297,62 @@ def test_run_reports_pinned_version(fixtures_dir):
     )
 
 
-def _pair_getprocaddress(resolutions, call_addresses):
-    """The production pairing rule, extracted so a test can drive it.
-
-    Mirrors `_getprocaddress_call_sites`' decision exactly; a test that builds
-    CallSite objects by hand instead pins nothing, because the rule under test
-    never runs.
-    """
-    distinct_resolved = {name for _, name in resolutions}
-    attributable = len(call_addresses) <= len(distinct_resolved)
-    named = []
-    for address in call_addresses:
-        preceding = [n for (a, n) in resolutions if a < address]
-        if not preceding:
-            continue
-        name = preceding[-1] if (attributable and len(set(preceding)) == 1) else None
-        named.append((address, name))
-    return named
-
-
 def test_getprocaddress_pairing_names_only_attributable_sites():
-    """The rule itself, over the shapes that distinguish right from wrong.
+    """The production decision, over the shapes that distinguish right from wrong.
 
-    An earlier attempt counted resolutions across the whole function, which left
-    al-khaser's sub_4782b0 -- one resolution feeding fourteen indirect calls --
-    with all fourteen still named PDBOpenValidate5, the very rows the fix was
-    written for. It also discarded two shapes where the name IS attributable.
+    Calls `attributable_getprocaddress_name` directly rather than a copy of it:
+    an earlier version of this test reimplemented the rule and guarded against
+    drift with substring assertions on the source, which pins the copy and not
+    the code.
     """
-    import inspect
+    from clew.channels.binaryninja.callsites import (
+        _NO_RESOLUTION,
+        attributable_getprocaddress_name,
+    )
 
-    from clew.channels.binaryninja import callsites as cs_mod
+    def name_for(resolutions, calls, at):
+        return attributable_getprocaddress_name(resolutions, calls, at)
 
-    # The extracted rule must not drift from the production one.
-    source = inspect.getsource(cs_mod._getprocaddress_call_sites)
-    assert "len(indirect_calls) <= len(distinct_resolved)" in source
-    assert "len(set(preceding)) == 1" in source
+    # One name, one call: the only shape attributable without dataflow.
+    assert name_for([(0x401000, "IsDebuggerPresent")], [0x401010], 0x401010) == (
+        "IsDebuggerPresent"
+    )
 
-    # Interleaved: the first call has exactly one resolution before it.
-    assert _pair_getprocaddress(
-        [(0x401000, "IsDebuggerPresent"), (0x401020, "NtQueryInformationProcess")],
-        [0x401010, 0x401030],
-    ) == [(0x401010, "IsDebuggerPresent"), (0x401030, None)]
+    # The same API resolved twice is one name, not an ambiguity.
+    assert name_for([(0x401000, "X"), (0x401008, "X")], [0x401010], 0x401010) == "X"
 
-    # The same API resolved twice is still one name, not an ambiguity.
-    assert _pair_getprocaddress(
-        [(0x402000, "IsDebuggerPresent"), (0x402010, "IsDebuggerPresent")],
-        [0x402020],
-    ) == [(0x402020, "IsDebuggerPresent")]
+    # A resolution at a HIGHER address can still reach the call, because MSVC
+    # tail-places a cold fallback block after the epilogue. Address order cannot
+    # see that, so a site with one apparently-preceding name is NOT nameable.
+    assert (
+        name_for(
+            [(0x401000, "RegOpenKeyExW"), (0x401040, "RegCloseKey")], [0x401020], 0x401020
+        )
+        is None
+    )
 
-    # Resolve both up front, then call both: this is the idiom that produced the
-    # wrong names, and neither site is attributable without dataflow.
-    assert _pair_getprocaddress(
-        [(0x403000, "A"), (0x403010, "B")], [0x403020, 0x403030]
-    ) == [(0x403020, None), (0x403030, None)]
+    # Resolve both up front, then call both: the idiom that produced the wrong
+    # names in the first place.
+    assert name_for([(0x403000, "A"), (0x403010, "B")], [0x403020, 0x403030], 0x403020) is None
 
     # al-khaser sub_4782b0: one resolution, fourteen indirect calls.
-    sites = _pair_getprocaddress(
-        [(0x47839F, "PDBOpenValidate5")], [0x4783B0 + i * 8 for i in range(14)]
+    calls = [0x4783B0 + i * 8 for i in range(14)]
+    assert all(
+        name_for([(0x47839F, "PDBOpenValidate5")], calls, at) is None for at in calls
     )
-    assert len(sites) == 14
-    assert [name for _, name in sites] == [None] * 14
 
-    # al-khaser sub_477eb0: three resolutions, all before three calls.
-    sites = _pair_getprocaddress(
-        [
-            (0x477F1F, "RegOpenKeyExW"),
-            (0x477F31, "RegQueryValueExW"),
-            (0x477F43, "RegCloseKey"),
-        ],
-        [0x477F70, 0x477FC4, 0x477FDC],
-    )
-    assert [name for _, name in sites] == [None, None, None]
+    # al-khaser sub_477eb0: three resolutions, all below three calls.
+    resolutions = [
+        (0x477F1F, "RegOpenKeyExW"),
+        (0x477F31, "RegQueryValueExW"),
+        (0x477F43, "RegCloseKey"),
+    ]
+    three = [0x477F70, 0x477FC4, 0x477FDC]
+    assert all(name_for(resolutions, three, at) is None for at in three)
+
+    # No resolution before the call at all: not a consumer, so not recorded.
+    assert name_for([(0x401040, "X")], [0x401000], 0x401000) is _NO_RESOLUTION
+
 
 
 def test_ambiguous_getprocaddress_keeps_the_site_but_not_the_name():

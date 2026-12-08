@@ -467,6 +467,49 @@ def _classify_import_symbol(sym, SymbolType):
     return (clean, RESOLUTION_IMPORT, None)
 
 
+_NO_RESOLUTION = object()
+"""Sentinel: no GetProcAddress precedes this call, so it is not a consumer."""
+
+
+def attributable_getprocaddress_name(resolutions, call_addresses, call_address):
+    """The API name for one indirect call, or None when it is not attributable.
+
+    Returns `_NO_RESOLUTION` when no resolution precedes the call at all, which
+    means the call is not a GetProcAddress consumer and should not be recorded.
+
+    Named only when the function resolves exactly ONE name and makes exactly
+    ONE indirect call, which is the only shape attributable without the dataflow
+    this pass does not run.
+
+    Two earlier rules were each wrong in the direction that matters. Counting
+    resolutions across the function left al-khaser's sub_4782b0 -- one
+    resolution feeding fourteen calls -- naming all fourteen. Counting distinct
+    names PRECEDING a site then named a site wrongly, because address order is
+    not reachability: MSVC tail-places a cold fallback block after the epilogue,
+    so in `p = GPA("A"); if (!p) goto fb; use: p(); return; fb: p = GPA("B");
+    goto use;` the second resolution sits at a HIGHER address than the call it
+    reaches, leaving one name apparently preceding and the site named with the
+    wrong API. Deciding that properly needs dominance over the MLIL CFG.
+
+    The yield is deliberately near zero: 0 of al-khaser's 17 sites are named, so
+    `getprocaddress` no longer appears in that artifact. That is the honest
+    position -- a site whose API cannot be attributed statically is recorded as
+    `unknown`, and Channel 3 reads the API off the running process, which is
+    what Channel 3 is for. A wrong name tells a consumer to retarget the wrong
+    call; an absent one tells it to go and look.
+
+    Public (no leading underscore) because it is the decision this pass is most
+    likely to be got wrong, and a test that reimplements it pins nothing.
+    """
+    preceding = [name for (address, name) in resolutions if address < call_address]
+    if not preceding:
+        return _NO_RESOLUTION
+    distinct_resolved = {name for _, name in resolutions}
+    if len(distinct_resolved) == 1 and len(call_addresses) == 1:
+        return preceding[-1]
+    return None
+
+
 def _getprocaddress_call_sites(bv, MediumLevelILOperation, SymbolType) -> list:
     """Find indirect call sites whose target was resolved by GetProcAddress,
     naming each from the GetProcAddress string argument.
@@ -560,13 +603,35 @@ def _getprocaddress_call_sites(bv, MediumLevelILOperation, SymbolType) -> list:
         # least some of those calls are not the resolved pointer -- one
         # resolution and fourteen dispatches is a vtable, not fourteen calls to
         # PDBOpenValidate5 -- and nothing here traces which is which.
-        distinct_resolved = {n for _, n in gpa_names}
-        attributable = len(indirect_calls) <= len(distinct_resolved)
+        # Named only when the function resolves exactly ONE name and makes
+        # exactly ONE indirect call, which is the only shape attributable
+        # without dataflow this pass does not run.
+        #
+        # Two earlier rules were each wrong in the direction that matters.
+        # Counting resolutions across the function left al-khaser's sub_4782b0 --
+        # one resolution feeding fourteen calls -- naming all fourteen. Counting
+        # distinct names PRECEDING a site then named a site wrongly, because
+        # `a < call.address` is address order and not reachability: MSVC tail-
+        # places a cold fallback block after the epilogue, so in
+        # `p = GPA("A"); if (!p) goto fb; use: p(); return; fb: p = GPA("B");
+        # goto use;` the second resolution sits at a HIGHER address than the
+        # call it reaches, leaving one name apparently preceding and the site
+        # named with the wrong API. Deciding that properly needs dominance over
+        # the MLIL CFG.
+        #
+        # The yield is deliberately near zero: 0 of al-khaser's 17 sites are
+        # named, so `getprocaddress` no longer appears in that artifact. That is
+        # the honest position -- a site whose API cannot be attributed statically
+        # is recorded as `unknown` and Channel 3 reads the API off the running
+        # process, which is what Channel 3 is for. A wrong name tells a consumer
+        # to retarget the wrong call; an absent one tells it to go and look.
+        call_addresses = [c.address for c in indirect_calls]
         for call in indirect_calls:
-            preceding = [n for (a, n) in gpa_names if a < call.address]
-            if not preceding:
+            api_name = attributable_getprocaddress_name(
+                gpa_names, call_addresses, call.address
+            )
+            if api_name is _NO_RESOLUTION:
                 continue
-            api_name = preceding[-1] if (attributable and len(set(preceding)) == 1) else None
             sites.append(
                 CallSite(
                     api_name=api_name,

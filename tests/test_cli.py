@@ -1477,19 +1477,32 @@ def test_record_write_is_atomic(tmp_path):
     original = json.dumps({"candidates": [{"comparison_candidates": [1, 2, 3]}]})
     path.write_text(original)
 
-    real_write = Path.write_text
+    # The temporary is written through os.open/os.fdopen so it can be created
+    # with its final mode, so the failure is injected at the write itself.
+    import errno
+    import os as os_module
 
-    def fail_on_tmp(self, text, *a, **k):
-        if self.name.endswith(".tmp"):
-            raise OSError(28, "No space left on device")
-        return real_write(self, text, *a, **k)
+    real_fdopen = os_module.fdopen
 
-    with mock.patch.object(Path, "write_text", fail_on_tmp), pytest.raises(OSError):
-        cli._emit_record({"candidates": [{"comparison_candidates": [1, 2, 3, 4]}]},
-                         path, "summary", force=True)
+    def fail_on_write(fd, *a, **k):
+        handle = real_fdopen(fd, *a, **k)
+
+        def no_space(_text):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        handle.write = no_space
+        return handle
+
+    with mock.patch.object(os_module, "fdopen", fail_on_write), pytest.raises(OSError):
+        cli._emit_record(
+            {"candidates": [{"comparison_candidates": [1, 2, 3, 4]}]},
+            path,
+            "summary",
+            force=True,
+        )
 
     assert path.read_text() == original
-    assert not (tmp_path / "r.json.tmp").exists()
+    assert [p.name for p in tmp_path.iterdir() if ".tmp" in p.name] == []
 
 
 def test_pipe_mode_checkpoint_avoids_the_shared_default():
@@ -1807,16 +1820,22 @@ def test_enospc_propagates_rather_than_writing_in_place(tmp_path):
     original = '{"old": 1}'
     record.write_text(original)
 
-    real_write = Path.write_text
+    import os as os_module
 
-    def no_space(self, text, *a, **k):
-        if ".tmp" in self.name:
-            raise OSError(errno.ENOSPC, "No space left on device")
-        return real_write(self, text, *a, **k)
+    real_fdopen = os_module.fdopen
 
-    with mock.patch.object(Path, "write_text", no_space), pytest.raises(OSError):
+    def no_space(fd, *a, **k):
+        handle = real_fdopen(fd, *a, **k)
+        handle.write = lambda _text: (_ for _ in ()).throw(
+            OSError(errno.ENOSPC, "No space left on device")
+        )
+        return handle
+
+    with mock.patch.object(os_module, "fdopen", no_space), pytest.raises(OSError):
         _write_atomically(record, '{"new": 1}')
 
+    # The old record is intact, which is the whole point: the fallback must not
+    # catch ENOSPC and write in place.
     assert record.read_text() == original
 
 
@@ -1848,3 +1867,74 @@ def test_an_unreadable_task_directory_is_an_error(tmp_path):
     finally:
         os.chmod(files, 0o755)
     assert client.count_cmplog_lines(42, storage_root=tmp_path) == 1
+
+
+def test_runtime_weight_survives_a_top_level_non_object():
+    """`[]`, `"x"`, `42`, `null` and `true` are all valid JSON records on disk.
+
+    Each raised AttributeError on `.get`, out of _emit_record and past main()'s
+    `except RecordRegression` as a traceback. The predecessor raised the same
+    way, so this closes a gap rather than a regression -- but the docstring
+    claimed to be defensive about shape throughout.
+    """
+    from clew.cli import _runtime_weight
+
+    for shape in ([], "x", 42, None, True, 3.5):
+        assert _runtime_weight(shape) == 0, shape
+
+
+def test_runtime_weight_counts_collection_shapes_consistently():
+    """A set must not score differently from a list.
+
+    `_would_regress` compares an on-disk record, always lists because it came
+    through json.loads, against an in-memory one that need not be. A shape
+    counted on one side and not the other refuses a write carrying the same
+    information.
+    """
+    from clew.cli import _runtime_weight
+
+    as_list = {"candidates": [{"candidate_values": [{"source_channels": ["drio"]}]}]}
+    as_tuple = {"candidates": ({"candidate_values": ({"source_channels": ("drio",)},)},)}
+    as_set = {"candidates": [{"candidate_values": [{"source_channels": {"drio"}}]}]}
+    assert _runtime_weight(as_list) == 1
+    assert _runtime_weight(as_tuple) == 1
+    assert _runtime_weight(as_set) == 1
+
+
+def test_the_temp_file_never_holds_the_record_at_a_wider_mode(tmp_path):
+    """The payload must not be group-readable even briefly.
+
+    Writing first and fixing the mode afterwards left the complete record
+    world-readable for the duration of a multi-megabyte write, which is the
+    exposure the mode preservation exists to prevent.
+    """
+    import os
+    import stat
+    from unittest import mock
+
+    from clew.cli import _write_atomically
+
+    record = tmp_path / "r.json"
+    record.write_text('{"old": 1}')
+    os.chmod(record, 0o600)
+
+    modes = []
+    real_open = os.open
+
+    def spy(path, flags, mode=0o777, *a, **k):
+        if ".tmp" in str(path):
+            modes.append(mode)
+        return real_open(path, flags, mode, *a, **k)
+
+    with mock.patch.object(os, "open", spy):
+        _write_atomically(record, '{"new": 1}' * 5000)
+
+    assert modes == [0o600]
+    assert stat.S_IMODE(record.stat().st_mode) == 0o600
+
+    # A record that does not exist yet does not arrive at the umask's discretion.
+    fresh = tmp_path / "fresh.json"
+    modes.clear()
+    with mock.patch.object(os, "open", spy):
+        _write_atomically(fresh, "{}")
+    assert modes == [0o600]

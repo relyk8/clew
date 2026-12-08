@@ -625,6 +625,17 @@ def _has_runtime_data(record) -> bool:
     return False
 
 
+_SIZED_SHAPES = (list, tuple, set, frozenset)
+"""Collection shapes a record's lists may legitimately arrive as.
+
+One tuple used everywhere in `_runtime_weight`, because an inconsistency there
+is an asymmetry in `_would_regress`: the record on disk always comes through
+json.loads and so is always lists, while the incoming record is in memory and
+need not be. A shape counted on one side and not the other refuses a write that
+carries the same information.
+"""
+
+
 def _runtime_weight(record) -> int:
     """How much Channel 3 observation a record carries.
 
@@ -640,24 +651,30 @@ def _runtime_weight(record) -> int:
     # main()'s `except RecordRegression`, as a bare traceback -- where the
     # boolean helper it replaced merely returned True.
     def _count(value) -> int:
-        return len(value) if isinstance(value, (list, tuple, dict)) else 0
+        return len(value) if isinstance(value, _SIZED_SHAPES) else 0
+
+    # A top-level non-object is valid JSON and reached this as `[]`, `"x"`, `42`,
+    # `null` or `true`, each raising AttributeError on `.get` -- out of
+    # _emit_record and past main()'s `except RecordRegression` as a traceback.
+    if not isinstance(record, dict):
+        return 0
 
     total = 0
     candidates = record.get("candidates")
-    for candidate in candidates if isinstance(candidates, list) else []:
+    for candidate in candidates if isinstance(candidates, _SIZED_SHAPES) else []:
         if not isinstance(candidate, dict):
             continue
         total += _count(candidate.get("comparison_candidates"))
         if candidate.get("api_resolution") == "runtime":
             total += 1
         values = candidate.get("candidate_values")
-        for value in values if isinstance(values, list) else []:
+        for value in values if isinstance(values, _SIZED_SHAPES) else []:
             if not isinstance(value, dict):
                 continue
             channels = value.get("source_channels")
             # A list membership test, not a substring one: `"drio" in "drio"` is
             # also True, so a string here scored as a real observation.
-            if isinstance(channels, (list, tuple)) and "drio" in channels:
+            if isinstance(channels, _SIZED_SHAPES) and "drio" in channels:
                 total += 1
     return total
 
@@ -727,7 +744,19 @@ def _write_atomically(path: Path, text: str) -> None:
         pass  # no existing file, so nothing to preserve
     tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
     try:
-        tmp.write_text(text)
+        # Created with the final mode, not chmod'ed after. Writing first and
+        # fixing the mode afterwards left the complete record group- and
+        # world-readable for the duration of a multi-megabyte write, which is
+        # the exposure this preservation exists to prevent. 0o600 is the default
+        # for a target that does not exist yet: a new record holding
+        # malware-derived strings should not arrive at the umask's discretion.
+        fd = os.open(
+            tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode if mode is not None else 0o600
+        )
+        # fdopen takes ownership of fd, so closing the file closes it on every
+        # path including an exception.
+        with os.fdopen(fd, "w") as handle:
+            handle.write(text)
     except OSError as exc:
         # Only "this directory will not take a new entry", which is how a
         # read-only parent holding a writable record presents. That configuration
@@ -752,8 +781,6 @@ def _write_atomically(path: Path, text: str) -> None:
         target.write_text(text)
         return
     try:
-        if mode is not None:
-            os.chmod(tmp, mode)
         os.replace(tmp, target)
     except BaseException:
         tmp.unlink(missing_ok=True)
