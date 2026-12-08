@@ -603,24 +603,6 @@ def _getprocaddress_call_sites(bv, MediumLevelILOperation, SymbolType) -> list:
         # least visible, rather than a record carrying 17 fewer candidates than
         # a previous run with nothing explaining the difference.
         #
-        # Two conditions, because one is not enough and an earlier attempt used
-        # only a count of resolutions in the whole function:
-        #
-        # Per site, exactly one DISTINCT name must precede it. Counting
-        # occurrences instead discarded a function that resolves the same API
-        # twice -- `if (!p) p = GetProcAddress(...)` in two branches, or a retry
-        # -- where the name is unambiguous. Counting across the whole function
-        # instead of per site discarded the first call of an interleaved
-        # resolve/call/resolve/call sequence, where only one resolution precedes
-        # it.
-        #
-        # And the function must not make more indirect calls than it resolves
-        # pointers. That is what catches al-khaser's sub_4782b0: one resolution
-        # feeding fourteen indirect calls, which a per-site distinct-name test
-        # alone would name all fourteen of. More calls than pointers means at
-        # least some of those calls are not the resolved pointer -- one
-        # resolution and fourteen dispatches is a vtable, not fourteen calls to
-        # PDBOpenValidate5 -- and nothing here traces which is which.
         # Named only when the function resolves exactly ONE name and makes
         # exactly ONE indirect call, which is the only shape attributable
         # without dataflow this pass does not run.

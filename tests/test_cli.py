@@ -1968,3 +1968,125 @@ def test_the_temp_file_never_holds_the_record_at_a_wider_mode(tmp_path):
     with mock.patch.object(os, "open", spy):
         _write_atomically(fresh, "{}")
     assert modes == [0o600]
+
+
+def test_unreadable_log_dir_is_an_error_not_an_empty_correlation(tmp_path):
+    """The same defect fixed for --task, left open on the path --task recommends.
+
+    `pathlib.Path.glob` swallows the scandir error, so an unreadable directory
+    returned no matches and raised nothing: exit 0 with a record asserting the
+    sample made no observable environment checks, where --task exits 2. And
+    --task's own error message says "For logs you already hold, use: clew
+    correlate --log-dir <dir>".
+    """
+    import os
+    from types import SimpleNamespace
+
+    from clew import cli
+
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    (log_dir / "drtrace.1.1.log").write_text(
+        "# drtrace v2 pid=1 tid=1\n"
+        "T1 pc=0x401000 cmp seq=2 src0=reg:eax=0x1 src1=imm=0x1 jcc=jz\n"
+    )
+    record = tmp_path / "r.json"
+    record.write_text(
+        json.dumps(
+            {
+                "sample_sha256": "a" * 64,
+                "sample_path": "s.exe",
+                "clew_version": "0.1.0",
+                "capa_techniques": [],
+                "derivation_status": None,
+                "total_iterations": 1,
+                "candidates": [],
+            }
+        )
+    )
+
+    def run(output):
+        args = SimpleNamespace(
+            record=record, log_dir=str(log_dir), task=None, output=output, force=True,
+            max_cmp_records=0, module_base=None, storage_root=str(tmp_path), cape_url="x",
+        )
+        return cli._cmd_correlate(args)
+
+    unreadable = tmp_path / "o1.json"
+    os.chmod(log_dir, 0o000)
+    try:
+        assert run(unreadable) != 0
+        assert not unreadable.exists()
+    finally:
+        os.chmod(log_dir, 0o755)
+
+    readable = tmp_path / "o2.json"
+    assert run(readable) == 0
+    assert readable.exists()
+
+
+def test_a_failed_chmod_does_not_cost_the_atomicity(tmp_path):
+    """A mode that cannot be carried is worth a warning, not the guarantee.
+
+    The chmod sat inside the try whose `except OSError` falls back to an
+    in-place write, so an EPERM from a filesystem that does not implement chmod
+    discarded a perfectly good temporary, truncated the real record and rewrote
+    it non-atomically -- while the log blamed "cannot create a temporary file".
+    """
+    import errno
+    import os
+    import stat
+    from unittest import mock
+
+    from clew.cli import _write_atomically
+
+    record = tmp_path / "r.json"
+    record.write_text('{"old": 1}')
+    os.chmod(record, 0o640)
+
+    real_chmod = os.chmod
+
+    def refuse_tmp(path, mode, *a, **k):
+        if ".tmp" in str(path):
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+        return real_chmod(path, mode, *a, **k)
+
+    with mock.patch.object(os, "chmod", refuse_tmp):
+        _write_atomically(record, '{"new": 1}')
+
+    # The write completed, and it completed atomically: mkstemp's 0o600 is what
+    # the target now carries, because the mode could not be set.
+    assert json.loads(record.read_text()) == {"new": 1}
+    assert stat.S_IMODE(record.stat().st_mode) == 0o600
+
+
+def test_the_dashboard_count_is_cached_per_directory_state(tmp_path):
+    """Counting by parsing is correct and ~48x a line scan.
+
+    `clew tasks --watch` calls render() fresh every interval, so an uncached
+    4.5-second count over ten tasks could not finish inside a 2-second frame.
+    The mtime key means a task still being written is re-counted.
+    """
+    from clew.channels.cape.client import CapeClient
+
+    files = tmp_path / "1" / "files"
+    files.mkdir(parents=True)
+    (files / "drtrace.100.7.log").write_text(
+        "# drtrace v2 pid=100 tid=7\n"
+        + "".join(
+            f"T7 pc=0x40{i:04x} cmp seq={i + 2} src0=reg:eax=0x{i} src1=imm=0x1 jcc=jz\n"
+            for i in range(20)
+        )
+    )
+    client = CapeClient.__new__(CapeClient)
+    client._count_cache = {}
+
+    assert client.count_cmplog_lines(1, storage_root=tmp_path) == 20
+    assert len(client._count_cache) == 1
+
+    # A new log changes the directory mtime, so the count is redone.
+    (files / "drtrace.100.8.log").write_text(
+        "# drtrace v2 pid=100 tid=8\n"
+        "T8 pc=0x402000 cmp seq=99 src0=reg:eax=0x1 src1=imm=0x1 jcc=jz\n"
+    )
+    assert client.count_cmplog_lines(1, storage_root=tmp_path) == 21

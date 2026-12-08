@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import time
 from pathlib import Path
+from typing import ClassVar
 from typing import Any, Callable
 
 import requests
@@ -314,6 +315,14 @@ class CapeClient:
                 f"Copy them to a readable dir and use: clew correlate --log-dir <dir>"
             ) from exc
 
+    # Cache keyed on the task and the directory's mtime. Counting by parsing is
+    # correct but ~48x a line scan (4.5s against 0.09s on a 21 MB log), and
+    # `clew tasks --watch` calls render() fresh every interval, so a default
+    # 2-second frame over ten tasks could not come close to finishing. A
+    # terminal task's logs do not change, and the mtime key means a task still
+    # being written is re-counted rather than served stale.
+    _count_cache: ClassVar[dict] = {}
+
     def count_cmplog_lines(
         self,
         task_id: int,
@@ -342,6 +351,14 @@ class CapeClient:
         capped: this feeds a dashboard, and an exact number past the cap would
         not change what it tells an analyst.
         """
+        files_dir = Path(storage_root) / str(task_id) / "files"
+        try:
+            key = (int(task_id), str(files_dir), files_dir.stat().st_mtime_ns)
+        except OSError:
+            key = None
+        if key is not None and key in self._count_cache:
+            return self._count_cache[key]
+
         try:
             logs, kind = self.fetch_trace_logs(task_id, storage_root)
         except CapeError:
@@ -362,13 +379,16 @@ class CapeClient:
                 # Module records are provenance, present on any run that started
                 # at all, and block records have no consumer, so neither
                 # distinguishes a working detonation from a dead one either.
-                return len(trace.comparisons)
+                count = len(trace.comparisons)
+            else:
+                from clew.channels.cape.cmplog_parse import parse_cmplog_files
 
-            from clew.channels.cape.cmplog_parse import parse_cmplog_files
-
-            return len(parse_cmplog_files(logs, max_records=DASHBOARD_COUNT_CAP))
+                count = len(parse_cmplog_files(logs, max_records=DASHBOARD_COUNT_CAP))
         except (PermissionError, OSError):
             return None
+        if key is not None:
+            self._count_cache[key] = count
+        return count
 
 
 # ---------- round-trip harness ----------

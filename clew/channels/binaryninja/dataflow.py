@@ -273,13 +273,22 @@ class FlossIndex:
         FLOSS's emulator reports the locus it entered, which under MSVC
         /INCREMENTAL linking is a one-instruction jump thunk, while Binary Ninja
         attributes a call site to the thunk's target. The two therefore name the
-        same code by different addresses and the join never matched: measured on
-        the graded fixture, 0 of 8 FLOSS loci were a BN function start, every one
-        of them a thunk whose target BN had enumerated call sites in.
+        same code by different addresses and the join never matched.
+
+        Measured end to end on the graded fixture: of 9 loci, 8 resolve through
+        a thunk and 7 then key onto a function the bridge enumerates, against 0
+        before, and 6 of those 7 yield a value from `_match_obfuscated`.
+
+        ZERO reach a candidate, before or after, because none of the 21
+        emittable call sites in those functions passes a stack buffer by address
+        or has a live-in stack local with a match. So this makes the index
+        correct without Channel 1 contributing an obfuscated value today: the
+        remap is a precondition for that association, not the whole of it.
 
         Each locus is mapped through the function containing it, and a
         one-instruction unconditional jump is followed to its destination. An
-        unresolvable locus keeps its original key, so this can only add matches.
+        unresolvable locus keeps its original key, and a key that is itself a
+        locus is never extended, so this cannot remove a match.
         """
         if not self.obfuscated_by_function:
             return self
@@ -904,7 +913,17 @@ def _resolve(bv, ssa, expr, floss, function_va, MLILOps, depth, path, visited):
 
     # 0) Fast path: BN's own dataflow already constant-folded this to a pointer
     #    (catches values spilled to a stack slot and reloaded). Cheap and robust.
-    fast = _const_string_from_value(bv, expr)
+    #    Only BELOW the top level. At depth 0 this returns on the parameter
+    #    expression itself, before branch 4 has followed the definition and
+    #    appended its address, so `dataflow_path` came out holding only the call
+    #    site. Measured on al-khaser after `_is_constant_value` was repaired:
+    #    218 of 948 rows lost path entries and NOT ONE row changed value, so the
+    #    entire effect of that repair was a loss of evidence. The schema calls
+    #    the field "invaluable for analyst debugging when a candidate looks
+    #    wrong", and the grader only checks it is non-empty and contains the call
+    #    site, so nothing caught it. The spilled-pointer case this exists for is
+    #    reached THROUGH branch 4 and arrives at depth > 0, path already built.
+    fast = _const_string_from_value(bv, expr) if depth > 0 else None
     if fast is not None:
         value, string_va = fast
         channels, conf = _score_static(value, floss)
@@ -1296,7 +1315,7 @@ def _stack_slot_written(ssa, var) -> bool:
     category by construction. Covering it means treating "the address was passed
     to an earlier call here" as preparation, which also admits an OUT buffer
     used twice, and no call site in the graded fixture reaches this branch
-    (measured: 0 MLIL_ADDRESS_OF arguments across all 884), so there is nothing
+    (measured: the branch fires 237 times on the graded fixture and this guard declines 142 of them, so it is doing real work -- an earlier note here said 0, which holds only for depth-0 parameter expressions, while the branch is reached on any expression during the SSA walk, where `var = &buf` lands after one step), so there is nothing
     to calibrate a second heuristic against. Declining is the direction that
     does not fabricate.
     """

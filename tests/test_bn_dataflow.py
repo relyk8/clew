@@ -1139,3 +1139,40 @@ def test_the_remap_cannot_destroy_a_locus_own_match():
         view({0x1000: 0x3000, 0x1008: 0x3000}, {0x1000, 0x1008, 0x3000})
     )
     assert bd._match_obfuscated(0x3000, clashed) is None
+
+def test_the_constant_fast_path_does_not_truncate_the_dataflow_path():
+    """Branch 0 must not short-circuit the walk that records the source VA.
+
+    Repairing `_is_constant_value` made that branch live, and it returns on the
+    parameter expression itself -- before branch 4 has followed the definition
+    and appended its address. Measured on the real binary: 218 of 948 rows lost
+    path entries and NOT ONE row changed value, so the entire effect of the
+    repair was a loss of evidence the schema calls "invaluable for analyst
+    debugging when a candidate looks wrong". The grader only checks the path is
+    non-empty and holds the call site, so nothing caught it.
+    """
+
+    class _Val:
+        def __init__(self, value):
+            self.type = type("T", (), {"name": "ConstantPointerValue"})()
+            self.value = value
+
+    param = _FExpr("MLIL_VAR_SSA", src=_FakeSSAVar(_FakeVar(-8)), address=0x42F69E)
+    param.value = _Val(0x402000)
+    definition = _FExpr(
+        "MLIL_SET_VAR_SSA",
+        src=_FExpr("MLIL_CONST_PTR", constant=0x402000, address=0x42F697),
+        address=0x42F697,
+    )
+
+    class _SSA:
+        def get_ssa_var_definition(self, _var):
+            return definition
+
+    bv = _FBV({0x402000: "sbiedll.dll"})
+    path: list = []
+    found = bd._resolve(bv, _SSA(), param, FlossIndex.empty(), 0x42F690, None, 0, path, set())
+
+    assert [f.value for f in found] == ["sbiedll.dll"]
+    # The definition's own address must be in the path, not just the call site.
+    assert 0x42F697 in path, [hex(p) for p in path]

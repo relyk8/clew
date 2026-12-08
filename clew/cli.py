@@ -726,10 +726,11 @@ def _write_atomically(path: Path, text: str) -> None:
     gives -- 0o664 here -- silently widening every record on a shared analysis
     host holding malware-derived data.
 
-    The temporary name carries the pid. One shared `<path>.tmp` meant two runs on
-    the same sample fought over one file, and the loser died on an uncaught
-    FileNotFoundError out of os.replace; worse, the failure path unlinked a
-    temporary another process still owned.
+    The temporary name comes from `tempfile.mkstemp`, not from the pid. A
+    pid-built name collided with a stale temporary left by a crashed run whose
+    pid had been recycled, and `os.open` ignores its mode argument when the file
+    exists, so the stale file's mode survived the write and `os.replace` handed
+    it to the target. A pid is also not unique across threads or PID namespaces.
 
     A hard-linked target DOES lose its link, because os.replace rewrites the
     directory entry. That is the accepted cost: writing in place would keep the
@@ -769,8 +770,6 @@ def _write_atomically(path: Path, text: str) -> None:
         # path including an exception.
         with os.fdopen(fd, "w") as handle:
             handle.write(text)
-        if mode is not None and mode != 0o600:
-            os.chmod(tmp, mode)
     except OSError as exc:
         # Only "this directory will not take a new entry", which is how a
         # read-only parent holding a writable record presents. That configuration
@@ -796,6 +795,23 @@ def _write_atomically(path: Path, text: str) -> None:
             tmp.unlink(missing_ok=True)
         target.write_text(text)
         return
+    # The mode is carried in its own guard, AFTER the fallback decision. Inside
+    # the block above, a chmod that fails -- EPERM on a filesystem that does not
+    # implement it, which a vfat or CIFS results share does -- took the
+    # in-place-write fallback: the temporary was discarded, the real record was
+    # truncated and rewritten non-atomically, and the log blamed "cannot create
+    # a temporary file" when the temporary had been created and written fine.
+    # A mode that cannot be carried is worth a warning, not the guarantee.
+    if mode is not None and mode != 0o600:
+        try:
+            os.chmod(tmp, mode)
+        except OSError as exc:
+            logging.getLogger("clew.cli").warning(
+                "could not carry mode %o onto %s (%s); it will be created at 0o600",
+                mode,
+                target,
+                exc,
+            )
     try:
         os.replace(tmp, target)
     except BaseException:
@@ -879,6 +895,19 @@ def _cmd_static(args) -> int:
 
 def _logs_from_dir(log_dir: Path) -> tuple[list[Path], str | None]:
     """(logs, kind) for a local directory. drtrace wins when both are present."""
+    from clew.channels.cape.client import CapeError
+
+    # Readability checked once, not left to the glob. `pathlib.Path.glob`
+    # swallows the scandir error, so an unreadable directory returned no matches
+    # and raised nothing -- the same defect fixed for `--task`, left open on the
+    # path that `--task`'s own error message recommends as the alternative.
+    # Measured: exit 0 with a record asserting the sample made no observable
+    # environment checks, where `--task` exits 2.
+    if not os.access(log_dir, os.R_OK | os.X_OK):
+        raise CapeError(
+            f"cannot read Channel 3 logs in {log_dir}: not readable and "
+            f"traversable by this user"
+        )
     for kind in ("drtrace", "cmplog"):
         # Same ordering as fetch_trace_logs: module tables first. `sorted()`
         # alone puts `<kind>.<pid>.modules.log` AFTER every thread log, which
@@ -992,7 +1021,16 @@ def _cmd_correlate(args) -> int:
         if not log_dir.is_dir():
             log.error("log dir not found: %s", log_dir)
             return 1
-        logs, kind = _logs_from_dir(log_dir)
+        from clew.channels.cape.client import CapeError
+
+        try:
+            logs, kind = _logs_from_dir(log_dir)
+        except CapeError as e:
+            # Mirrors the --task branch below. An unreadable directory is an
+            # error rather than an empty result, so the run does not write a
+            # record asserting the sample made no observable environment checks.
+            log.error("%s", e)
+            return 2
         if not logs:
             log.warning(
                 "no drtrace.*.log or cmplog.*.log files in %s (nothing to correlate)", log_dir

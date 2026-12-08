@@ -500,7 +500,16 @@ def _floss_cache_read(sha, sigs_path, cache_dir):
 
     try:
         return floss.load_floss_results(data_path)
-    except floss.FlossError as e:
+    except floss.FlossParseError as e:
+        # FlossParseError only. load_floss_results also raises FlossImportError
+        # when flare-floss is absent, and both are FlossError, so a missing
+        # install was reported as "FLOSS cache data is unreadable: flare-floss is
+        # not installed; re-run with --refresh-floss-cache" and `clew static`
+        # exited 2. The cache was fine and the suggested flag does not help. An
+        # import failure now propagates to _run_floss_stage, which degrades it
+        # with a warning -- matching what the same sample does with no cache
+        # entry at all, instead of the presence of one turning a degraded run
+        # into a failed one.
         # A corrupt KEY file already raised FlossCacheStale naming the fix; a
         # corrupt or truncated DATA file raised FlossParseError from here, which
         # is outside _run_floss_stage's guard and outside what _cmd_static
