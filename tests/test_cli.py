@@ -1788,20 +1788,38 @@ def test_atomic_write_preserves_mode_and_symlinks(tmp_path):
     assert json.loads(real.read_text()) == {"new": 1}
 
 
-def test_atomic_write_temp_name_is_process_unique():
-    """A shared temp name let two runs on one sample fight over one file.
+def test_atomic_write_temp_name_is_unique_per_call(tmp_path):
+    """Two writers of one record must not share a temporary.
 
-    The loser died on an uncaught FileNotFoundError out of os.replace, and the
-    failure path unlinked a temporary another process still owned.
+    A name built from the pid collided with a STALE temp left by a crashed run
+    whose pid had been recycled -- and os.open ignores its mode argument when
+    the file exists, so the stale file's mode survived and os.replace handed it
+    to the target, silently defeating the mode preservation in the widening
+    direction. A pid is also not unique across threads or PID namespaces.
     """
-    import inspect
     import os
+    import stat
 
-    from clew import cli
+    from clew.cli import _write_atomically
 
-    source = inspect.getsource(cli._write_atomically)
-    assert "os.getpid()" in source, "the temporary name must be process-scoped"
-    assert f".{os.getpid()}.tmp" == f".{os.getpid()}.tmp"
+    target = tmp_path / "r.json"
+    target.write_text('{"old": 1}')
+    os.chmod(target, 0o600)
+
+    # A leftover temporary at a wider mode, as a crash would leave.
+    stale = tmp_path / f".r.json.{os.getpid()}.tmp"
+    stale.write_text("leftover junk")
+    os.chmod(stale, 0o644)
+
+    _write_atomically(target, '{"new": 1}')
+
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    assert json.loads(target.read_text()) == {"new": 1}
+
+    # Two calls in a row must not leave anything behind either.
+    _write_atomically(target, '{"newer": 1}')
+    leftovers = [p.name for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
+    assert leftovers == [stale.name], leftovers
 
 
 def test_enospc_propagates_rather_than_writing_in_place(tmp_path):

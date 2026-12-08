@@ -24,6 +24,7 @@ import logging
 import os
 import stat
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -742,21 +743,34 @@ def _write_atomically(path: Path, text: str) -> None:
         mode = stat.S_IMODE(target.stat().st_mode)
     except OSError:
         pass  # no existing file, so nothing to preserve
-    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    # mkstemp, not a name built from the pid.
+    #
+    # It creates the file atomically with O_EXCL at 0o600, which fixes three
+    # things a constructed name got wrong. A pid-scoped name collides with a
+    # STALE temp left by a crashed run whose pid has since been recycled, and
+    # `os.open` ignores its mode argument when the file already exists, so the
+    # stale file's mode -- 0o644 in testing -- survived the write and
+    # `os.replace` handed it to the target: the mode preservation silently
+    # failed in the widening direction, which is the whole exposure it exists to
+    # close. A pid is also not unique across threads, or across PID namespaces
+    # sharing a bind-mounted results directory.
+    #
+    # The payload is written at 0o600 and the mode set afterwards, so the record
+    # is never readable more widely than its final intent while it is being
+    # written. A multi-megabyte malware-derived record was previously
+    # world-readable for the duration of its own write.
+    tmp = None
     try:
-        # Created with the final mode, not chmod'ed after. Writing first and
-        # fixing the mode afterwards left the complete record group- and
-        # world-readable for the duration of a multi-megabyte write, which is
-        # the exposure this preservation exists to prevent. 0o600 is the default
-        # for a target that does not exist yet: a new record holding
-        # malware-derived strings should not arrive at the umask's discretion.
-        fd = os.open(
-            tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode if mode is not None else 0o600
+        fd, tmp_name = tempfile.mkstemp(
+            dir=target.parent, prefix=f".{target.name}.", suffix=".tmp"
         )
+        tmp = Path(tmp_name)
         # fdopen takes ownership of fd, so closing the file closes it on every
         # path including an exception.
         with os.fdopen(fd, "w") as handle:
             handle.write(text)
+        if mode is not None and mode != 0o600:
+            os.chmod(tmp, mode)
     except OSError as exc:
         # Only "this directory will not take a new entry", which is how a
         # read-only parent holding a writable record presents. That configuration
@@ -769,7 +783,8 @@ def _write_atomically(path: Path, text: str) -> None:
         # the record this function exists to protect. Those propagate with the
         # old record still intact.
         if exc.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
-            tmp.unlink(missing_ok=True)
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
             raise
         logging.getLogger("clew.cli").warning(
             "cannot create a temporary file beside %s (%s); writing in place, "
@@ -777,7 +792,8 @@ def _write_atomically(path: Path, text: str) -> None:
             target,
             exc,
         )
-        tmp.unlink(missing_ok=True)
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
         target.write_text(text)
         return
     try:
