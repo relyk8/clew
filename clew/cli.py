@@ -816,7 +816,13 @@ def _emit_record(record, output, summary: str, force: bool = False) -> None:
         path = _default_record_path(record)
     else:
         path = output
-    if not force and _would_regress(record, path):
+    # The pipe-mode checkpoint is `run`'s own scratch file, not a user artifact,
+    # and `_cmd_run`'s tail writes the CORRELATED record to it. So on a second
+    # `run -o -` the static checkpoint regressed against that, and the refusal
+    # advised "-o <path> to write elsewhere" when `-o -` was already passed and
+    # there is no path the user can give. Moving the suffix relocated the defect
+    # rather than removing it.
+    if not force and output != Path("-") and _would_regress(record, path):
         raise RecordRegression(
             f"{path} already holds more Channel 3 runtime data than this record. "
             f"Re-run with --force to overwrite it, or -o <path> to write elsewhere."
@@ -874,7 +880,16 @@ def _cmd_static(args) -> int:
 def _logs_from_dir(log_dir: Path) -> tuple[list[Path], str | None]:
     """(logs, kind) for a local directory. drtrace wins when both are present."""
     for kind in ("drtrace", "cmplog"):
-        logs = sorted(log_dir.glob(f"{kind}.*.log"))
+        # Same ordering as fetch_trace_logs: module tables first. `sorted()`
+        # alone puts `<kind>.<pid>.modules.log` AFTER every thread log, which
+        # makes the table the first thing a record cap drops -- and losing it
+        # does not merely lose modules, it leaves main_module unresolvable and
+        # PCs unrebased, so comparisons attach to the wrong static call sites.
+        # Measured on the same logs under the same cap: this path got 0 modules
+        # and no main module where the client path got both.
+        logs = sorted(
+            log_dir.glob(f"{kind}.*.log"), key=lambda q: ("modules" not in q.name, q.name)
+        )
         if logs:
             return logs, kind
     return [], None
@@ -886,6 +901,16 @@ def _apply_correlation(record: dict, logs: list[Path], kind: str | None, args, l
     Shared by `correlate` and `run` so the two verbs cannot drift on which
     parser, which entry point, or which caps they use.
     """
+    # Cleared for BOTH log families, before either parse. The record is loaded
+    # from disk and re-correlated, so a marker left by an earlier capped drtrace
+    # run survived a COMPLETE cmplog correlation -- correlate_record mutates and
+    # returns the record it is given, carrying every top-level key forward -- and
+    # the summary then qualified exact counts as lower bounds with
+    # channel3_records_consumed frozen at the old cap. Clearing claims nothing
+    # about this parse; it only stops asserting a previous one's.
+    record.pop("channel3_truncated", None)
+    record.pop("channel3_records_consumed", None)
+
     if kind == "drtrace":
         from clew.channels.cape.correlate import correlate_trace
         from clew.channels.cape.drtrace_parse import parse_drtrace_files
@@ -905,18 +930,9 @@ def _apply_correlation(record: dict, logs: list[Path], kind: str | None, args, l
         # correlation from a complete one: without the marker, a candidate with
         # no comparisons reads as a call the sample never checked rather than
         # one whose comparisons were past the cap.
-        # Set AND cleared. The record is loaded from disk and re-correlated, so
-        # leaving a stale marker in place meant a complete re-run -- the fix-up
-        # the parser's own warning invites -- kept asserting its counts were
-        # lower bounds when they were exact, with records_consumed frozen at the
-        # old cap. That inverts the defect this marker exists to close, in the
-        # direction that makes an analyst discard good data.
         if trace.truncated:
             enriched["channel3_truncated"] = True
             enriched["channel3_records_consumed"] = trace.records_consumed
-        else:
-            enriched.pop("channel3_truncated", None)
-            enriched.pop("channel3_records_consumed", None)
         return enriched
 
     from clew.channels.cape.cmplog_parse import parse_cmplog_files
@@ -959,11 +975,15 @@ def _cmd_correlate(args) -> int:
     except FileNotFoundError:
         log.error("record not found: %s", record_path)
         return 1
-    except (OSError, json.JSONDecodeError) as exc:
-        # A file that exists but is not a readable record. Only
-        # FileNotFoundError was handled, so pointing -r at a text file, a
-        # directory or a half-written record gave a bare traceback next to a
-        # perfectly good "record not found" message for the adjacent case.
+    except (OSError, ValueError) as exc:
+        # ValueError, not JSONDecodeError: UnicodeDecodeError is a ValueError and
+        # not a JSONDecodeError, so `-r` pointed at a BINARY file -- the likeliest
+        # version of this mistake is pointing it at the sample -- still gave a
+        # bare traceback. `_would_regress` 245 lines earlier already catches
+        # (OSError, ValueError), so the two sites in one file disagreed.
+        #
+        # A file that exists but is not a readable record: a text file, a
+        # directory, a half-written record or a binary.
         log.error("record not usable: %s (%s)", record_path, exc)
         return 1
 

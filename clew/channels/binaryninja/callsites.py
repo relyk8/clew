@@ -47,6 +47,8 @@ records the currently-validated core version. Bump when re-validating.
 
 from __future__ import annotations
 
+import logging
+
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -64,6 +66,8 @@ BN_PINS: dict[str, str] = {
 RESOLUTION_IMPORT = "import"
 RESOLUTION_GETPROCADDRESS = "getprocaddress"
 RESOLUTION_ORDINAL = "ordinal"
+_log = logging.getLogger(__name__)
+
 RESOLUTION_UNKNOWN = "unknown"  # intermediate-only; dropped before schema mapping
 
 V1_SCHEMA_RESOLUTIONS = frozenset(
@@ -491,12 +495,21 @@ def attributable_getprocaddress_name(resolutions, call_addresses, call_address):
     reaches, leaving one name apparently preceding and the site named with the
     wrong API. Deciding that properly needs dominance over the MLIL CFG.
 
-    The yield is deliberately near zero: 0 of al-khaser's 17 sites are named, so
-    `getprocaddress` no longer appears in that artifact. That is the honest
-    position -- a site whose API cannot be attributed statically is recorded as
-    `unknown`, and Channel 3 reads the API off the running process, which is
-    what Channel 3 is for. A wrong name tells a consumer to retarget the wrong
-    call; an absent one tells it to go and look.
+    The yield is deliberately near zero. On al-khaser's two GetProcAddress
+    functions -- three resolutions with three calls, and one resolution with
+    fourteen -- this rule names none of the 17 sites, where the previous rule
+    named 17 and 15 of those were wrong.
+
+    Said precisely, because it is easy to overstate: that is what the CODE now
+    does. `tests/fixtures/al-khaser_x86.bn_callsites.json` has not been
+    regenerated since the rule changed, so the committed artifact still carries
+    all 17 named rows, and no number read from it describes current behaviour.
+    Regenerating needs a Binary Ninja seat.
+
+    The position is the honest one either way -- a site whose API cannot be
+    attributed statically is recorded as `unknown`, and Channel 3 reads the API
+    off the running process, which is what Channel 3 is for. A wrong name tells
+    a consumer to retarget the wrong call; an absent one tells it to go and look.
 
     Public (no leading underscore) because it is the decision this pass is most
     likely to be got wrong, and a test that reimplements it pins nothing.
@@ -579,11 +592,16 @@ def _getprocaddress_call_sites(bv, MediumLevelILOperation, SymbolType) -> list:
         # so fewer named sites is the correct trade -- a consumer told the API
         # at a site is RegCloseKey when it is RegOpenKeyExW retargets the wrong
         # call, where an unnamed site merely goes uninstrumented.
-        # The SITE survives an ambiguous resolution even though the NAME does
-        # not. An indirect call is a real call site worth instrumenting, and
-        # Channel 3 reads the API off the running process, so recording it as
-        # `unknown` keeps it available to the runtime channel while
-        # schema_emittable drops it from the static record.
+        # The SITE is recorded with an `unknown` resolution even though the NAME
+        # is not, and schema_emittable drops those so they never reach a record.
+        #
+        # They do not reach anything else either. Earlier wording here claimed
+        # they stay "available to the runtime channel", which is not realised:
+        # `_run_bn_stage` bridges `schema_emittable()` and never persists the
+        # BNCallSites, so on the production path an unnameable indirect call is
+        # enumerated and discarded. The count is logged below so the loss is at
+        # least visible, rather than a record carrying 17 fewer candidates than
+        # a previous run with nothing explaining the difference.
         #
         # Two conditions, because one is not enough and an earlier attempt used
         # only a count of resolutions in the whole function:
@@ -645,6 +663,14 @@ def _getprocaddress_call_sites(bv, MediumLevelILOperation, SymbolType) -> list:
                 )
             )
 
+    unnameable = sum(1 for cs in sites if cs.api_resolution == RESOLUTION_UNKNOWN)
+    if unnameable:
+        _log.info(
+            "%d GetProcAddress-resolved indirect call site(s) have no statically "
+            "attributable API and are not emitted; Channel 3 reads the API off "
+            "the running process",
+            unnameable,
+        )
     return sites
 
 

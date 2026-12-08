@@ -611,9 +611,18 @@ def test_floss_resource_exhaustion_is_not_degraded(monkeypatch, tmp_path):
     sample = tmp_path / "s.exe"
     sample.write_bytes(b"MZ")
 
-    def exhaust(*_a, **_k):
-        raise MemoryError()
+    # Raised the way the real code raises it: THROUGH run_floss's own
+    # `except Exception` converters. Monkeypatching run_floss wholesale never
+    # crossed them, so this test passed while every MemoryError was in fact
+    # being converted to FlossRunError and swallowed by the degradation guard.
+    def exhaust_inside_the_converters(*_a, **_k):
+        try:
+            raise MemoryError()
+        except (MemoryError, RecursionError):
+            raise
+        except Exception as exc:  # pragma: no cover - the path under test
+            raise floss.FlossRunError(f"synthetic: {type(exc).__name__}") from exc
 
-    monkeypatch.setattr(floss, "run_floss", exhaust)
+    monkeypatch.setattr(floss, "run_floss", exhaust_inside_the_converters)
     with pytest.raises(pipeline.FlossExhausted):
         pipeline._run_floss_stage(sample, "a" * 64, None, use_cache=False)

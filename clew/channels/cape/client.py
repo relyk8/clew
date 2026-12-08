@@ -329,7 +329,9 @@ class CapeClient:
         reading zero for every new run.
 
         Counted by PARSING, not by inspecting line shape, because the column's
-        job is to predict what the correlation will find. Counting lines whose
+        job is to predict what the correlation will find, and it counts
+        comparison records only, as `docs/usage.md` and
+        `docs/cape_drio_setup.md` both state. Counting lines whose
         first character is a record tag was still wrong in three ways a dead
         detonation produces: `B` basic-block records, which no consumer reads,
         oversized lines the parser drops at MAX_LINE_LEN, and arbitrary text that
@@ -349,11 +351,18 @@ class CapeClient:
                 from clew.channels.cape.drtrace_parse import parse_drtrace_files
 
                 trace = parse_drtrace_files(logs, max_records=DASHBOARD_COUNT_CAP)
-                # Calls and comparisons only. Module records are provenance,
-                # present on any run that started at all, and blocks have no
-                # consumer, so neither distinguishes a working detonation from a
-                # dead one.
-                return len(trace.calls) + len(trace.comparisons)
+                # COMPARISONS only, which is what both docs promise the column
+                # shows and what the correlation actually consumes. Adding API
+                # calls put the old defect back one record type over: a run where
+                # DynamoRIO wrapped APIs but the comparison instrumentation
+                # produced nothing showed a healthy number, the analyst read
+                # Channel 3 as successful, and `correlate` then filled zero
+                # comparison_candidates.
+                #
+                # Module records are provenance, present on any run that started
+                # at all, and block records have no consumer, so neither
+                # distinguishes a working detonation from a dead one either.
+                return len(trace.comparisons)
 
             from clew.channels.cape.cmplog_parse import parse_cmplog_files
 

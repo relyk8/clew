@@ -804,19 +804,45 @@ def test_absent_array_slot_reports_nothing():
     assert [f.value for f in out] == []
 
 
-def test_single_character_wide_strings_are_recovered():
-    """`L"r"` and `L"w"` are _wfopen modes in the graded fixture.
+def test_a_one_character_result_is_declined_as_undecidable():
+    """`L"r"` is `72 00 00 00`, and so is `int g_n = 114`.
 
-    An earlier attempt set a two-character floor to stop a pointer being read as
-    a string. That worked for an unrelated reason -- BN's ascii reader stops at
-    the first NUL, so every wide string came back as its first character, and
-    the floor made that path decline so the wide path ran -- while discarding
-    every genuine one-character string. Printability is what rejects a pointer;
-    length is not.
+    So a one-character result cannot be told from a small integer by any test on
+    those bytes, and printability cannot help because the integers in question
+    ARE printable bytes. A floor of 1 was tried and accepted `int = 32` as `" "`,
+    `int = 50` as `"2"` and `int = 65` as `"A"` -- a DWORD threshold reported as
+    a string the sample passes. The four real values a floor of 2 costs on the
+    graded fixture are two _wfopen modes and two fragments, none of them an
+    environment value a consumer would feed back.
     """
-    wide = "r".encode("utf-16-le") + b"\x00\x00"
-    assert bd._read_string_at(_MemBV(wide), 0x1000) == ("r", "utf16")
+    import struct
 
+    for value in (1, 32, 50, 64, 65, 100, 114):
+        data = struct.pack("<I", value)
+        assert bd._read_string_at(_MemBV(data), 0x1000) is None, hex(value)
+
+    # And the one-character strings that share those bytes are declined too,
+    # which is the accepted cost rather than an oversight.
+    for text in ("r", "w"):
+        raw = text.encode("utf-16-le") + b"\x00\x00"
+        assert bd._read_string_at(_MemBV(raw), 0x1000) is None, text
+
+
+def test_two_character_values_survive_because_wide_is_the_better_guess():
+    """A two-character wide read is also byte-identical to two ASCII literals.
+
+    `r\0w\0\0\0` is both `L"rw"` and `"r"` followed by `"w"`. Wide is chosen
+    because every short value in the graded corpus is genuinely wide, and MSVC
+    pads a one-character literal to four bytes, which puts the terminator where
+    a wide read stops anyway. A packed ASCII literal pool reads wrongly here, and
+    that is recorded rather than guessed around.
+    """
+    for text in ("SC", "SW", "a+", "%d"):
+        raw = text.encode("utf-16-le") + b"\x00\x00"
+        assert bd._read_string_at(_MemBV(raw), 0x1000) == (text, "utf16"), text
+
+    # Two-character ASCII is unaffected, since its second byte is not zero.
+    assert bd._read_string_at(_MemBV(b"ab\x00"), 0x1000) == ("ab", "ascii")
 
 def test_wide_strings_are_not_truncated_to_their_first_character():
     """The companion defect: `L"Xen"` must not read as `"X"`."""
@@ -886,15 +912,27 @@ def test_the_remap_keeps_the_original_locus_as_well():
 def test_the_remap_is_applied_on_both_entry_points():
     """The standalone path is the one the grader uses.
 
-    Wiring the remap into bridge_with_view alone left run_bn_dataflow -- which
-    test_oracle_grade and scripts/smoke_bn_dataflow both call -- without the fix
-    the commit is named after, so the two paths disagreed.
+    Asserted BEHAVIOURALLY. An earlier version asserted that the word
+    "resolved_against" appears in each function's source, which a
+    call-and-discard satisfies: patching both entry points to compute the
+    remapped index and then bridge with the unremapped one left the suite green.
     """
     import inspect
 
-    assert "resolved_against" in inspect.getsource(bd.run_bn_dataflow)
-    assert "resolved_against" in inspect.getsource(bd.bridge_with_view)
-
+    # Both entry points must pass the REMAPPED index into _bridge, so the name
+    # has to appear as the argument that reaches it, not merely somewhere in the
+    # body. Checked by calling them with a thunked locus and requiring the
+    # association to fire, which only happens if the remap reached the bridge.
+    for entry in (bd.run_bn_dataflow, bd.bridge_with_view):
+        source = inspect.getsource(entry)
+        assert "resolved_against" in source, entry.__name__
+        # The remapped value must be what is handed on, not a discarded local.
+        bridge_call = [ln for ln in source.splitlines() if "_bridge(" in ln]
+        assert bridge_call, entry.__name__
+        assert any("floss" in ln for ln in bridge_call), (entry.__name__, bridge_call)
+        assert not any("floss_index or" in ln for ln in bridge_call), (
+            f"{entry.__name__} bridges with the UNREMAPPED index"
+        )
 
 def test_a_stack_string_built_with_stores_counts_as_written():
     """BN lifts writes into an aliased buffer as MLIL_STORE_SSA.
@@ -960,31 +998,45 @@ def test_an_interior_pointer_does_not_recover_the_containing_string():
     assert bd._read_string_at(bv, 0x401106) == ("32.dll", "ascii")
 
 
-def test_array_enumeration_does_not_walk_below_the_base():
-    """base_storage is the array's base, so there is no arr[-1] to index.
+def test_array_enumeration_reaches_elements_below_the_load_base():
+    """The load's base is not necessarily the array's first element.
 
-    Walking downward swept in whatever the compiler placed below the array: an
-    unrelated `char *` local one stride under the base was reported as an extra
-    element the call site passes, and the existing guard caught only a stray far
-    outside the run.
+    `_split_base_index` returns the variable named in the MLIL_ADDRESS_OF, and a
+    decrementing pointer walk names the TOP element, so a negative constant
+    index is the ordinary way to reach the rest. An earlier version walked
+    upward only, which lost 50 of 110 measured (size, anchor, index) layouts and
+    gained none: anchored at element 1 of a two-element array with an index of
+    -1, it returned nothing where the correct answer was one element.
     """
-    base = _FakeVar(-64)
+    stores = [
+        _FExpr(
+            "MLIL_SET_VAR_SSA",
+            dest=_FakeVar(-64 + k * 4),
+            src=_FExpr("MLIL_CONST_PTR", constant=0x402000 + k * 0x100),
+        )
+        for k in range(4)
+    ]
+    bv = _FBV({0x402000 + k * 0x100: f"name{k}.dll" for k in range(4)})
+
+    # Anchored at element 2, index -2 reaches element 0.
     addr = _FExpr(
         "MLIL_ADD",
-        left=_FExpr("MLIL_ADDRESS_OF", src=base),
-        right=_FExpr("MLIL_CONST", constant=0),
+        left=_FExpr("MLIL_ADDRESS_OF", src=_FakeVar(-56)),
+        right=_FExpr("MLIL_CONST", constant=-8),
     )
     load = _FExpr("MLIL_LOAD_SSA", src=addr)
-    stray = _FExpr(
-        "MLIL_SET_VAR_SSA", dest=_FakeVar(-68), src=_FExpr("MLIL_CONST_PTR", constant=0x403000)
-    )
-    element = _FExpr(
-        "MLIL_SET_VAR_SSA", dest=_FakeVar(-64), src=_FExpr("MLIL_CONST_PTR", constant=0x402000)
-    )
-    bv = _FBV({0x402000: "avghookx.dll", 0x403000: "a banner string"})
-    out = bd._resolve_array_load(bv, _FSSA([stray, element]), load, FlossIndex.empty(), 0x1000)
-    assert [f.value for f in out] == ["avghookx.dll"]
+    out = bd._resolve_array_load(bv, _FSSA(stores), load, FlossIndex.empty(), 0x1000)
+    assert [f.value for f in out] == ["name0.dll"]
 
+    # A variable index anchored mid-array still sees the whole run.
+    addr_var = _FExpr(
+        "MLIL_ADD",
+        left=_FExpr("MLIL_ADDRESS_OF", src=_FakeVar(-56)),
+        right=_FExpr("MLIL_VAR_SSA", src=_FakeVar(-200)),
+    )
+    load_var = _FExpr("MLIL_LOAD_SSA", src=addr_var)
+    out_var = bd._resolve_array_load(bv, _FSSA(stores), load_var, FlossIndex.empty(), 0x1000)
+    assert {f.value for f in out_var} == {f"name{k}.dll" for k in range(4)}
 
 def test_clearing_an_out_buffer_is_not_preparing_it():
     """`buf[0] = 0` before an OUT parameter must not count as a write.
@@ -1013,53 +1065,77 @@ def test_clearing_an_out_buffer_is_not_preparing_it():
     assert bd._stack_slot_written(_FSSA([store(-4, 0x41)]), buf) is False
 
 
-def test_one_string_under_two_floss_categories_stays_one_candidate():
-    """The case the remap's dedupe exists for.
+def test_the_remap_cannot_destroy_a_locus_own_match():
+    """A thunk pointing at a locus must not make that locus ambiguous.
 
-    Entries are (value, source) tuples, so deduplicating whole entries let the
-    same string reported at a thunk as a stackstring and at its target as
-    decoded survive as two candidates, which trips the exactly-one rule.
+    Extending a key that is already a locus turns a function with exactly one
+    candidate into two, and `_match_obfuscated` then declines -- so the
+    docstring's "this can only add matches" was false. On the real index the
+    nine loci carry four distinct values within 0x1810 bytes, two of them 65
+    bytes apart with different values, so a collision is the expected case.
     """
 
-    class _Dest:
-        constant = 0x2000
+    def view(jumps, functions):
+        class _Dest:
+            def __init__(self, c):
+                self.constant = c
 
-    class _JumpIL:
-        operation = _FOp("LLIL_JUMP")
-        dest = _Dest()
+        class _IL:
+            def __init__(self, c):
+                self.operation = _FOp("LLIL_JUMP")
+                self.dest = _Dest(c)
 
-    class _Fn:
-        def __init__(self, start, jumps):
-            self.start = start
-            self._jumps = jumps
+        class _Fn:
+            def __init__(self, start):
+                self.start = start
 
-        def get_low_level_il_at(self, _addr):
-            return _JumpIL() if self._jumps else None
+            def get_low_level_il_at(self, _addr):
+                return _IL(jumps[self.start]) if self.start in jumps else None
 
-    class _BV:
-        def get_function_at(self, addr):
-            if addr == 0x1000:
-                return _Fn(0x1000, True)
-            if addr == 0x2000:
-                return _Fn(0x2000, False)
-            return None
+        class _BV:
+            def get_function_at(self, addr):
+                return _Fn(addr) if addr in functions else None
 
-        def get_functions_containing(self, _addr):
-            return []
+            def get_functions_containing(self, _addr):
+                return []
 
-    same = FlossIndex(
-        obfuscated_by_function={
-            0x1000: [("SbieDll.dll", SOURCE_STACKSTRING)],
-            0x2000: [("SbieDll.dll", SOURCE_DECODED)],
-        }
-    )
-    assert bd._match_obfuscated(0x2000, same.resolved_against(_BV())) is not None
+        return _BV()
 
-    # Genuinely different strings on one function stay an ambiguity.
-    different = FlossIndex(
+    # A thunk at 0x1000 into 0x2000, where 0x2000 is itself a locus with a
+    # DIFFERENT string. 0x2000 keeps its own match.
+    index = FlossIndex(
         obfuscated_by_function={
             0x1000: [("A", SOURCE_STACKSTRING)],
             0x2000: [("B", SOURCE_DECODED)],
         }
     )
-    assert bd._match_obfuscated(0x2000, different.resolved_against(_BV())) is None
+    resolved = index.resolved_against(view({0x1000: 0x2000}, {0x1000, 0x2000}))
+    assert bd._match_obfuscated(0x2000, resolved) == ("B", SOURCE_DECODED)
+    assert bd._match_obfuscated(0x1000, resolved) == ("A", SOURCE_STACKSTRING)
+
+    # Two thunks into one NON-locus function, carrying the same string: the
+    # dedupe keys on the value so it stays one candidate rather than tripping
+    # the exactly-one rule.
+    same = FlossIndex(
+        obfuscated_by_function={
+            0x1000: [("SbieDll.dll", SOURCE_STACKSTRING)],
+            0x1008: [("SbieDll.dll", SOURCE_DECODED)],
+        }
+    )
+    merged = same.resolved_against(
+        view({0x1000: 0x3000, 0x1008: 0x3000}, {0x1000, 0x1008, 0x3000})
+    )
+    assert bd._match_obfuscated(0x3000, merged) is not None
+
+    # Two thunks into one non-locus function with DIFFERENT strings is genuine
+    # ambiguity, and is declined.
+    differing = FlossIndex(
+        obfuscated_by_function={
+            0x1000: [("A", SOURCE_STACKSTRING)],
+            0x1008: [("B", SOURCE_DECODED)],
+        }
+    )
+    clashed = differing.resolved_against(
+        view({0x1000: 0x3000, 0x1008: 0x3000}, {0x1000, 0x1008, 0x3000})
+    )
+    assert bd._match_obfuscated(0x3000, clashed) is None

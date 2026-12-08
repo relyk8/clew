@@ -13,6 +13,7 @@ a given pin should cite it (see scripts/analyze_channel0.py).
 from __future__ import annotations
 
 import json
+import errno
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,6 +30,18 @@ CAPA_PINS: dict[str, str] = {
 
 class CapaError(Exception):
     """Base error for Channel 0."""
+
+
+class CapaUnavailableError(CapaError):
+    """The host could not start capa, so no classification was attempted.
+
+    Distinct from CapaNotFoundError, which says the binary is unusable, and from
+    CapaRunError, which says capa ran and failed. The record must leave
+    derivation_status null for this, because the schema reserves null for
+    "classification was skipped" and no_capa_signal for "capa ran and found
+    nothing usable" -- and an aggregate over a corpus cannot tell a sample with
+    no anti-analysis rules from a host that was out of file descriptors.
+    """
 
 
 class CapaNotFoundError(CapaError):
@@ -104,6 +117,17 @@ def run_capa(
         # because scripts/batch_channel0.py sniffs for them.
         raise CapaTimeoutError(f"capa timed out after {timeout}s on {sample_path}") from e
     except OSError as e:
+        # Host resource exhaustion is not a fact about the binary or the sample.
+        # ENOMEM, EMFILE, ENFILE and EAGAIN from subprocess.run are all OSError
+        # and none is a FileNotFoundError, so they landed in the clause below and
+        # the record then said no_capa_signal -- which the schema defines as capa
+        # having run and found nothing usable, and which
+        # scripts/analyze_channel0.py charts as a property of the sample. capa
+        # never started.
+        if e.errno in (errno.ENOMEM, errno.EMFILE, errno.ENFILE, errno.EAGAIN):
+            raise CapaUnavailableError(
+                f"the host could not start capa: {e.strerror} (errno {e.errno})"
+            ) from e
         # Every way the OS can refuse to run the binary, not only a missing
         # path. A --capa-bin pointing at a directory or at a file that lost its
         # +x bit raises PermissionError, which is an OSError but not a

@@ -196,6 +196,8 @@ def load_floss_results(path: Path, min_length: int = 4) -> FlossResult:
 
     try:
         doc = fr.read(Path(path))
+    except (MemoryError, RecursionError):
+        raise
     except Exception as e:
         raise FlossParseError(f"could not load FLOSS results from {path}: {e}") from e
 
@@ -247,8 +249,10 @@ def run_floss(
     # 1. static strings — always cheap, also used for language id upstream.
     try:
         static_strings = fm.get_static_strings(sample_path, min_length)
+    except (MemoryError, RecursionError):
+        raise
     except Exception as e:
-        raise FlossRunError(f"static string extraction failed: {e}") from e
+        raise FlossRunError(f"static string extraction failed: {type(e).__name__}: {e}") from e
 
     if analysis.enable_static_strings:
         doc.strings.static_strings = static_strings
@@ -261,9 +265,11 @@ def run_floss(
             sigpaths = fm.get_signatures(Path(sigs))
             vw = fm.load_vw(sample_path, fmt, sigpaths, save_workspace)
         except fm.WorkspaceLoadError as e:
-            raise FlossRunError(f"workspace load failed: {e}") from e
+            raise FlossRunError(f"workspace load failed: {type(e).__name__}: {e}") from e
+        except (MemoryError, RecursionError):
+            raise
         except Exception as e:
-            raise FlossRunError(f"workspace setup failed: {e}") from e
+            raise FlossRunError(f"workspace setup failed: {type(e).__name__}: {e}") from e
 
         # Every FLOSS call is wrapped, not only the extraction ones. The four
         # bare calls here -- get_imagebase, find_decoding_function_features, the
@@ -277,20 +283,26 @@ def run_floss(
         # adversarial code: precisely the input this tool exists for.
         try:
             doc.metadata.imagebase = fm.get_imagebase(vw)
+        except (MemoryError, RecursionError):
+            raise
         except Exception as e:
-            raise FlossRunError(f"imagebase read failed: {e}") from e
+            raise FlossRunError(f"imagebase read failed: {type(e).__name__}: {e}") from e
 
         try:
             selected_functions = fm.select_functions(vw, None)
+        except (MemoryError, RecursionError):
+            raise
         except Exception as e:
-            raise FlossRunError(f"function selection failed: {e}") from e
+            raise FlossRunError(f"function selection failed: {type(e).__name__}: {e}") from e
 
         try:
             decoding_features, _library = fm.find_decoding_function_features(
                 vw, selected_functions, disable_progress=True
             )
+        except (MemoryError, RecursionError):
+            raise
         except Exception as e:
-            raise FlossRunError(f"decoding-feature analysis failed: {e}") from e
+            raise FlossRunError(f"decoding-feature analysis failed: {type(e).__name__}: {e}") from e
 
         # 3. stack strings — exclude tight-loop functions when tight is on,
         #    matching main()'s FP-avoidance logic.
@@ -299,27 +311,35 @@ def run_floss(
             if enable_tight:
                 try:
                     stack_funcs = fm.get_functions_without_tightloops(decoding_features)
+                except (MemoryError, RecursionError):
+                    raise
                 except Exception as e:
-                    raise FlossRunError(f"tightloop partition failed: {e}") from e
+                    raise FlossRunError(f"tightloop partition failed: {type(e).__name__}: {e}") from e
             try:
                 doc.strings.stack_strings = fm.extract_stackstrings(
                     vw, stack_funcs, min_length, disable_progress=True
                 )
+            except (MemoryError, RecursionError):
+                raise
             except Exception as e:
-                raise FlossRunError(f"stack string extraction failed: {e}") from e
+                raise FlossRunError(f"stack string extraction failed: {type(e).__name__}: {e}") from e
 
         # 4. tight strings
         if enable_tight:
             try:
                 tight_funcs = fm.get_functions_with_tightloops(decoding_features)
+            except (MemoryError, RecursionError):
+                raise
             except Exception as e:
-                raise FlossRunError(f"tightloop partition failed: {e}") from e
+                raise FlossRunError(f"tightloop partition failed: {type(e).__name__}: {e}") from e
             try:
                 doc.strings.tight_strings = fm.extract_tightstrings(
                     vw, tight_funcs, min_length=min_length, disable_progress=True
                 )
+            except (MemoryError, RecursionError):
+                raise
             except Exception as e:
-                raise FlossRunError(f"tight string extraction failed: {e}") from e
+                raise FlossRunError(f"tight string extraction failed: {type(e).__name__}: {e}") from e
 
         # 5. decoded strings — top-20 by score + tight fvas, deduped.
         if enable_decoded:
@@ -327,14 +347,18 @@ def run_floss(
                 top = fm.get_top_functions(decoding_features, 20)
                 fvas = fm.get_function_fvas(top)
                 fvas = fm.append_unique(fvas, fm.get_tight_function_fvas(decoding_features))
+            except (MemoryError, RecursionError):
+                raise
             except Exception as e:
-                raise FlossRunError(f"decode-target selection failed: {e}") from e
+                raise FlossRunError(f"decode-target selection failed: {type(e).__name__}: {e}") from e
             if fvas:
                 try:
                     doc.strings.decoded_strings = fm.decode_strings(
                         vw, fvas, min_length, disable_progress=True
                     )
+                except (MemoryError, RecursionError):
+                    raise
                 except Exception as e:
-                    raise FlossRunError(f"decoded string extraction failed: {e}") from e
+                    raise FlossRunError(f"decoded string extraction failed: {type(e).__name__}: {e}") from e
 
     return _adapt_result_document(doc, min_length)

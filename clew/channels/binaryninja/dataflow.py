@@ -299,7 +299,21 @@ class FlossIndex:
             # loci resolves to no function at all.
             remapped.setdefault(locus, []).extend(entries)
             target = _thunk_target(bv, locus)
-            if target is not None and target != locus:
+            # Not onto a key that is ALREADY a locus. Extending one turns a
+            # function that had exactly one candidate into two, and
+            # _match_obfuscated then declines -- so the docstring's "this can
+            # only add matches" was false. On the real index the loci carry four
+            # distinct values across nine addresses within 0x1810 bytes, two of
+            # them 65 bytes apart with different values, so a collision is the
+            # expected case rather than a corner.
+            #
+            # The cost is forgoing a new match when a thunk's target happens to
+            # be another locus. All eight measured gains survive it.
+            if (
+                target is not None
+                and target != locus
+                and target not in self.obfuscated_by_function
+            ):
                 remapped.setdefault(target, []).extend(entries)
 
         # Deduplicated by value, so the same string arriving through both the
@@ -861,6 +875,24 @@ def _trace_arg(bv, ssa, expr, floss: FlossIndex, function_va: int, MLILOps):
     return (path, findings)
 
 
+def _onward_from_definition(definition):
+    """What to hand `_resolve` for a variable's defining instruction.
+
+    For every operation `src` is the defining expression, but on MLIL_VAR_PHI it
+    is a list of incoming SSA variables, and a list has no `.operation`, so
+    passing it falls through to the unresolved case. The phi must therefore be
+    handed on WHOLE so branch 5 can iterate it.
+
+    Shared by branches 4 and 5. It was first written inline in branch 4 only,
+    which left a phi whose incoming definition is itself a phi -- the ordinary
+    loop-carried shape -- unresolved.
+    """
+    opname = getattr(getattr(definition, "operation", None), "name", "")
+    if opname == "MLIL_VAR_PHI":
+        return definition
+    return getattr(definition, "src", None)
+
+
 def _resolve(bv, ssa, expr, floss, function_va, MLILOps, depth, path, visited):
     """Return a list of _Finding for `expr` (empty if unresolved)."""
     if depth > MAX_TRACE_DEPTH or expr is None:
@@ -951,7 +983,13 @@ def _resolve(bv, ssa, expr, floss, function_va, MLILOps, depth, path, visited):
             # such a value is reported as unresolved, as evidence the call needs
             # Channel 3. A register-passed parameter already declined, which is
             # why the gap read as handled.
-            if _is_stack_local(var):
+            # Both conditions, the same pair branch 3 applies. The write test
+            # was added to branch 3 and not here, in the same commit that added
+            # this call site, so a never-written slot reaching branch 4 -- a
+            # local whose only writes are through an aliased pointer has no var
+            # definition -- still received the function's FLOSS string at 0.6
+            # with two channels vouching for it.
+            if _is_stack_local(var) and _stack_slot_written(ssa, var):
                 match = _match_obfuscated(function_va, floss)
                 if match is not None:
                     value, source = match
@@ -975,8 +1013,7 @@ def _resolve(bv, ssa, expr, floss, function_va, MLILOps, depth, path, visited):
         # passing it made opname empty and fell through to the unresolved case
         # below -- which left branch 5 unreachable and every control-flow-merged
         # or loop-carried argument unresolved.
-        definition_op = getattr(getattr(definition, "operation", None), "name", "")
-        onward = definition if definition_op == "MLIL_VAR_PHI" else getattr(definition, "src", None)
+        onward = _onward_from_definition(definition)
         return _resolve(
             bv,
             ssa,
@@ -1006,7 +1043,7 @@ def _resolve(bv, ssa, expr, floss, function_va, MLILOps, depth, path, visited):
             got = _resolve(
                 bv,
                 ssa,
-                getattr(definition, "src", None),
+                _onward_from_definition(definition),
                 floss,
                 function_va,
                 MLILOps,
@@ -1112,18 +1149,34 @@ def _enumerate_pointer_array(ssa, base_storage, stride, bv):
     if base_storage not in slots:
         return []
 
-    # Upward only. `base_storage` is the array's base, the address the call site
-    # indexes from, so its elements are at base + k*stride for k >= 0 and there
-    # is no arr[-1] for the code to index. Walking downward swept in whatever
-    # the compiler happened to place below the array: an unrelated `char *`
-    # local one stride under the base was reported as an extra element the call
-    # site passes, and the existing guard only caught a stray far outside the
-    # run rather than one adjacent to it.
+    # Walked BOTH ways, because `base_storage` is not necessarily the array's
+    # first element. `_split_base_index` returns the storage of the variable
+    # named in the load's MLIL_ADDRESS_OF, and a decrementing pointer walk --
+    # `char **p = &arr[3]; while (p >= arr) f(*p--);` -- names the TOP element,
+    # so the elements below it are the rest of the array and a negative constant
+    # index is the ordinary way to reach them.
+    #
+    # An earlier attempt removed the downward walk on the reasoning that there
+    # is no arr[-1] to index. Measured against the pre-change version over 110
+    # (size, anchor, index) layouts: 50 lost the correct answer and none gained
+    # one. With the load anchored at element 1 of a two-element array and an
+    # index of -1, the old code returned exactly the right element and the new
+    # one returned nothing.
+    #
+    # The cost is the one this removal was reaching for: an unrelated `char *`
+    # local placed one stride below the array joins the run. That is a wider OR
+    # over candidate values for the call site, which the derivation stage treats
+    # as a set of possibilities, where a missing element is a value the search
+    # never tries. A wider set is the better failure here.
     run = [slots[base_storage]]
     s = base_storage + stride
     while s in slots:
         run.append(slots[s])
         s += stride
+    s = base_storage - stride
+    while s in slots:
+        run.insert(0, slots[s])
+        s -= stride
     return run
 
 
@@ -1352,12 +1405,33 @@ def _ssa_def(ssa, var):
 
 
 # A recovered string is fed to a sample as the value an API returned, so a wrong
-# one is worse than none. The guard against a stray byte is PRINTABILITY, not
-# length: `"\x01"` from an int global and `"4\x12@"` from an IAT slot are both
-# rejected by isprintable() alone, so a length floor buys nothing there and
-# costs every one-character string -- `L"r"` and `L"w"` are _wfopen modes in the
-# graded fixture, and single digits and spaces appear beside real values.
-MIN_RECOVERED_STRING = 1
+# one is worse than none.
+#
+# Two characters, and the reasoning matters because this was set to 1 and back.
+#
+# A ONE-character result is undecidable from the bytes. `L"r"` is
+# `72 00 00 00`, and so is `int g_n = 114`; measured, a floor of 1 accepted
+# `int = 32` as `" "`, `int = 50` as `"2"` and `int = 65` as `"A"`, which is a
+# DWORD threshold reported as a string the sample passes. Printability cannot
+# separate them, because the integers in question ARE printable bytes. A floor
+# of 1 was adopted on the grounds that it recovered four real values from the
+# graded fixture; those were two _wfopen mode strings and two fragments, none of
+# them an environment value a consumer would ever feed back.
+#
+# The floor is NOT what fixed wide-string truncation, which is why removing it
+# looked safe. BN's ascii reader stops at the first NUL, so `L"Xen"` came back
+# as `"X"`; a floor of 2 made that path decline so the wide path ran. That is
+# now handled directly by the byte-pattern test below, so the floor no longer
+# carries a second job.
+#
+# Residual, and genuinely undecidable: a TWO-character wide read is
+# byte-identical to two adjacent one-character ASCII literals -- `r\0w\0\0\0`
+# is both `L"rw"` and `"r"` followed by `"w"`. Wide is chosen, because every
+# short value in the graded corpus (`L"SC"`, `L"SW"`, `L"a+"`, `L"%d"`) is
+# genuinely wide, and MSVC pads a one-character literal to four bytes which puts
+# the terminator where a wide read stops anyway. A packed ASCII literal pool,
+# which GCC and Clang constant merging produce, reads wrongly here.
+MIN_RECOVERED_STRING = 2
 
 
 def _read_wide_string_at(bv, addr):

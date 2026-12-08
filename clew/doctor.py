@@ -315,11 +315,20 @@ def check_cape_storage(storage_root: str) -> Check:
     # Each probe is guarded: is_dir() on a path inside a non-traversable parent
     # raises PermissionError, which is the condition this check was extended to
     # diagnose, so letting it escape turned the diagnosis into a traceback.
-    for task in tasks[:MAX_TASK_PROBES]:
+    # Bounded by probes PERFORMED, not directories inspected. Slicing the task
+    # list meant five queued or failed directories -- which CAPE creates before
+    # `files/` and which arrive in bursts -- used up the budget and the check
+    # became the no-op it was extended to stop, reporting ok with an unreadable
+    # task right behind them.
+    probed = 0
+    for task in tasks:
+        if probed >= MAX_TASK_PROBES:
+            break
         files = task / "files"
         try:
             if not files.is_dir():
                 continue
+            probed += 1
             readable = os.access(files, os.R_OK | os.X_OK)
         except OSError as exc:
             return Check(

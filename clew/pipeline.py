@@ -254,6 +254,12 @@ def _run_capa_stage(sample, rules_path, sigs_path, capa_bin, timeout):
             capa_bin=capa_bin,
             timeout=timeout,
         )
+    except capa.CapaUnavailableError as e:
+        # Null, not no_capa_signal: nothing was classified, which is exactly
+        # what null means in the schema. Logged at error level because a host
+        # that cannot start a subprocess will affect every later sample too.
+        _log.error("capa: %s -- classification skipped, not recorded as a signal", e)
+        return [], None
     except capa.CapaError as e:
         # capa ran (or tried to) and produced nothing usable. Distinct from the
         # skip path above, which leaves derivation_status null. Logged because a

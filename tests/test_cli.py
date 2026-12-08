@@ -1652,15 +1652,27 @@ def test_records_column_counts_usable_records_only(tmp_path):
         + "TIMEOUT waiting for client\n" * 3
         + "Begin trace\n" * 2
         + "".join(f"B seq={i} T7 pc=0x40{i:04x}\n" for i in range(20))
+        # API call records are not comparisons either. Counting them put the
+        # defect back one record type over: a run where DynamoRIO wrapped APIs
+        # but the comparison instrumentation produced nothing showed a healthy
+        # number, and `correlate` then filled zero comparison_candidates.
         + "C seq=1 T7 api=GetTickCount site=0x401000 a0=0x0\n"
+        + "R seq=2 T7 api=GetTickCount site=0x401000 rv=0x1\n"
     )
     client = CapeClient.__new__(CapeClient)
-    assert client.count_cmplog_lines(1, storage_root=tmp_path) == 1
+    assert client.count_cmplog_lines(1, storage_root=tmp_path) == 0
 
     # An oversized line is dropped by the parser, so it must not be counted.
     (files / "drtrace.100.8.log").write_text(
         "# drtrace v2 pid=100 tid=8\n"
         + f"T8 pc=0x401000 cmp seq=9 src0=reg:eax=0x{'a' * 9000} src1=imm=0x1\n"
+    )
+    assert client.count_cmplog_lines(1, storage_root=tmp_path) == 0
+
+    # A real comparison IS counted, so the column is not simply always zero.
+    (files / "drtrace.100.9.log").write_text(
+        "# drtrace v2 pid=100 tid=9\n"
+        "T9 pc=0x401000 cmp seq=10 src0=reg:eax=0x1 src1=imm=0x1 jcc=jz\n"
     )
     assert client.count_cmplog_lines(1, storage_root=tmp_path) == 1
 

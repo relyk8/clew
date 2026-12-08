@@ -146,3 +146,51 @@ def test_run_floss_static_only_is_fast(fixtures_dir):
     # deobfuscation off -> those categories empty
     assert result.stackstring == []
     assert result.decoded == []
+
+
+def test_resource_exhaustion_is_not_converted_to_a_floss_fault():
+    """Every `except Exception` in run_floss must re-raise these first.
+
+    MemoryError and RecursionError are Exception subclasses, so converting them
+    to FlossRunError made them FlossError -- which the pipeline's degradation
+    guard catches BEFORE its own FlossExhausted clause. A host that ran out of
+    memory emulating hostile code therefore produced an empty Channel 1 index,
+    indistinguishable in the record from a sample with no obfuscated strings,
+    and `str(MemoryError())` is "" so the log line carried no reason at all.
+
+    Checked structurally, by walking the source, because reaching all twelve
+    conversion sites through the real vivisect would need a sample that actually
+    exhausts the host.
+    """
+    import ast
+    import inspect
+
+    from clew.channels import floss
+
+    tree = ast.parse(inspect.getsource(floss))
+    unguarded = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Try):
+            continue
+        names = []
+        for handler in node.handlers:
+            if handler.type is None:
+                names.append(("bare", handler.lineno))
+            elif isinstance(handler.type, ast.Name):
+                names.append((handler.type.id, handler.lineno))
+            elif isinstance(handler.type, ast.Tuple):
+                ids = tuple(e.id for e in handler.type.elts if isinstance(e, ast.Name))
+                names.append((ids, handler.lineno))
+        for index, (caught, lineno) in enumerate(names):
+            if caught != "Exception":
+                continue
+            earlier = [c for c, _ in names[:index]]
+            if not any(
+                isinstance(c, tuple) and "MemoryError" in c and "RecursionError" in c
+                for c in earlier
+            ):
+                unguarded.append(lineno)
+    assert not unguarded, (
+        f"`except Exception` at line(s) {unguarded} converts MemoryError and "
+        f"RecursionError into a FLOSS fault, which the pipeline then degrades"
+    )
