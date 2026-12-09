@@ -697,3 +697,16 @@ def test_an_implausible_region_extent_is_rejected():
     )
     assert trace.regions == []
     assert trace.dropped == 3
+
+
+def test_the_region_cap_notice_is_surfaced(tmp_path):
+    """Past the cap every region is untracked, so its call sites fall back to
+    the unstable address identity and read as new coverage each run. A quiet
+    log must not be mistaken for a sample that allocated nothing."""
+    from clew.channels.cape.drtrace_parse import parse_drtrace_files
+
+    log = tmp_path / "drtrace.7.9.log"
+    log.write_text("# drtrace v3 pid=7 tid=9\n# rgncapped after 4096 regions\n")
+    trace = parse_drtrace_files([log])
+    assert trace.rgn_capped == 4096
+    assert trace.dropped == 0

@@ -301,6 +301,12 @@ class Trace:
     # Distinct basic blocks the sample executed (client v2). Empty for a v1 log.
     blocks: list[BlockRecord] = field(default_factory=list)
     regions: list[RegionRecord] = field(default_factory=list)
+    # Regions the client stopped tracking because its table filled. Past that
+    # point every allocated region is untagged, so its call sites fall back to
+    # the unstable address identity and read as new coverage each run. A
+    # consumer that treated a quiet log as "the sample allocated nothing"
+    # would be wrong, which is why the notice is surfaced rather than skipped.
+    rgn_capped: int | None = None
     capped: list[CappedNotice] = field(default_factory=list)
     cmp_capped: list[CmpCapNotice] = field(default_factory=list)
     # Whether the record cap stopped the parse. Without it a budget-truncated
@@ -405,6 +411,10 @@ def parse_drtrace_lines(lines: Iterable[str], max_records: int | None = None) ->
             m = _HEADER_RE.match(stripped)
             if m:
                 pid = int(m.group(1))
+                continue
+            m = _RGNCAPPED_RE.match(stripped)
+            if m:
+                trace.rgn_capped = int(m.group(1))
                 continue
             m = _CAPPED_RE.match(stripped)
             if m:
@@ -720,6 +730,8 @@ def parse_drtrace_files(paths: Iterable[Path], max_records: int | None = None) -
         merged.comparisons.extend(part.comparisons)
         merged.blocks.extend(part.blocks)
         merged.regions.extend(part.regions)
+        if part.rgn_capped is not None:
+            merged.rgn_capped = max(merged.rgn_capped or 0, part.rgn_capped)
         merged.capped.extend(part.capped)
         merged.cmp_capped.extend(part.cmp_capped)
         merged.records_consumed += part.records_consumed
