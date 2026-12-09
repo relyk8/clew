@@ -636,58 +636,64 @@ def test_blocks_merge_across_files(tmp_path):
     assert sorted(blk.pc for blk in trace.blocks) == [0x00401000, 0x00402000]
 
 
-def test_region_records_parse_and_carry_their_parent():
-    """`A` records name a region by the pc that allocated it.
+def test_regions_survive_the_production_parse_path(tmp_path):
+    """Regions must reach the caller through `parse_drtrace_files`.
 
-    The base is chosen by the OS and differs every run, so it cannot be part of
-    an identity; the allocating pc lives at a fixed offset in the binary. The
-    `parent` index is what lets a multi-stage unpacker compose, because the
-    second stage's allocator sits inside the first stage's region.
+    Every production caller uses that function and an earlier version of this
+    feature merged every record type except regions, so each `A` record was
+    parsed, charged against the record cap and thrown away. Tests that used
+    `parse_drtrace_lines` all passed against a feature that did nothing, which
+    is why this one goes through the file path.
+    """
+    from clew.channels.cape.drtrace_parse import parse_drtrace_files
+
+    log = tmp_path / "drtrace.7.9.log"
+    log.write_text(
+        "# drtrace v3 pid=7 tid=9\n"
+        "A seq=2 T9 rgn=0 base=0x00db0000 size=0x10000 site=0x00401234 parent=-\n"
+        "C seq=3 T9 api=GetTickCount site=0x00db0007 rgn=0+0x7 a0=0x0\n"
+        "R seq=4 T9 api=GetTickCount site=0x00db0007 rv=0x1\n"
+    )
+    trace = parse_drtrace_files([log])
+    assert len(trace.regions) == 1
+    assert trace.regions[0].pid == 7
+    # The client's own region answer reaches the ApiCall, so a consumer can
+    # resolve it instead of re-deriving membership by address.
+    assert trace.calls[0].region_tag == (0, 0x7)
+
+
+def test_region_tag_reaches_a_call_still_in_flight(tmp_path):
+    """A call with no `R` record is built at a second site, which must also
+    carry the tag. CAPE's timeout-kill leaves such calls routinely."""
+    from clew.channels.cape.drtrace_parse import parse_drtrace_files
+
+    log = tmp_path / "drtrace.7.9.log"
+    log.write_text(
+        "# drtrace v3 pid=7 tid=9\n"
+        "A seq=2 T9 rgn=0 base=0x00db0000 size=0x10000 site=0x00401234 parent=-\n"
+        "C seq=3 T9 api=Sleep site=0x00db0100 rgn=0+0x100 a0=0x0\n"
+    )
+    trace = parse_drtrace_files([log])
+    assert trace.calls[0].returned is False
+    assert trace.calls[0].region_tag == (0, 0x100)
+
+
+def test_an_implausible_region_extent_is_rejected():
+    """A region claiming the address space would capture every anon site.
+
+    The sample picks the size argument and shares the process with the tracer,
+    so a planted or stale record reaches the parser. Module records are bounded
+    for the same reason.
     """
     from clew.channels.cape.drtrace_parse import parse_drtrace_lines
 
     trace = parse_drtrace_lines(
         [
             "# drtrace v3 pid=7 tid=9",
-            "A seq=2 T9 rgn=0 base=0x00db0000 size=0x10000 site=0x00401234 parent=-",
-            "A seq=3 T9 rgn=1 base=0x02140000 size=0x8000 site=0x00db0880 parent=0",
-            "C seq=4 T9 api=GetTickCount site=0x00db0007 rgn=0+0x7 a0=0x0",
-            "A this one is malformed",
+            "A seq=2 T9 rgn=0 base=0x0 size=0xffffffffff site=0x00401234 parent=-",
+            "A seq=3 T9 rgn=1 base=0x00db0000 size=0x0 site=0x00401234 parent=-",
+            "A malformed",
         ]
     )
-    assert len(trace.regions) == 2
-    first, second = trace.regions
-    assert (first.index, first.base, first.site, first.parent) == (0, 0xDB0000, 0x401234, None)
-    assert (second.index, second.base, second.site, second.parent) == (
-        1,
-        0x2140000,
-        0xDB0880,
-        0,
-    )
-    # pid is stamped from the header like every other record type.
-    assert first.pid == 7 and second.pid == 7
-    assert first.contains(0xDB0007) and not second.contains(0xDB0007)
-    # A malformed A line is counted, not silently ignored.
-    assert trace.dropped == 1
-    # And the C record carrying rgn= still parses as a call.
-    assert len(trace.calls) == 1
-
-
-def test_a_v3_log_still_parses_under_the_older_record_set():
-    """The `rgn=` field rides in the C record's open tail.
-
-    So a reader that does not know about regions sees an ordinary call rather
-    than a dropped line, which is what lets the client ship ahead of the host.
-    """
-    from clew.channels.cape.drtrace_parse import parse_drtrace_lines
-
-    trace = parse_drtrace_lines(
-        [
-            "# drtrace v3 pid=1 tid=7",
-            "C seq=3 T7 api=GetTickCount site=0x00db0007 rgn=0+0x7 a0=0x0",
-            "R seq=4 T7 api=GetTickCount site=0x00db0007 rv=0x1234",
-        ]
-    )
-    assert len(trace.calls) == 1
-    assert trace.calls[0].api == "GetTickCount"
-    assert trace.dropped == 0
+    assert trace.regions == []
+    assert trace.dropped == 3

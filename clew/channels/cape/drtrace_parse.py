@@ -56,15 +56,26 @@ _R_RE = re.compile(
 _B_RE = re.compile(r"^B\s+seq=(\d+)\s+T(\d+)\s+pc=(0x[0-9a-fA-F]+)\s*$")
 
 # A region the sample allocated at run time. `site` is the pc that called the
-# allocator and `parent` is the region that pc itself fell in, which is what
-# lets a multi-stage unpacker's regions compose into one stable identity.
+# allocator, which sits at a fixed offset in the binary, and `parent` is the
+# region that pc itself fell in, which is what lets a multi-stage unpacker
+# compose into one stable name.
 _A_RE = re.compile(
     r"^A\s+seq=(\d+)\s+T(\d+)\s+rgn=(\d+)\s+base=(0x[0-9a-fA-F]+)"
     r"\s+size=(0x[0-9a-fA-F]+)\s+site=(0x[0-9a-fA-F]+)\s+parent=(-|\d+)\s*$"
 )
 
-# `rgn=<idx>+0x<off>` on a C record: this call site sits inside that region.
+# `rgn=<idx>+0x<off>` on a C record: the client's own answer for which region
+# this call site is in, resolved with the table as it stood at the call.
 _RGN_RE = re.compile(r"\brgn=(\d+)\+(0x[0-9a-fA-F]+)\b")
+
+# The region table saturated; every later region is untracked.
+_RGNCAPPED_RE = re.compile(r"^#\s*rgncapped\s+after\s+(\d+)\s+regions\s*$")
+
+# A region claiming more than this is not credible and would make contains()
+# swallow every anonymous site in the trace. The sample chooses the size
+# argument, and the tracer's log path is one the sample shares, so a planted or
+# stale record reaches the parser like any other. Mirrors MAX_MODULE_EXTENT.
+MAX_REGION_EXTENT = 0x4000_0000
 # Every log file opens with `# drtrace v1 pid=<n> tid=<n>`, or `... modules` for
 # the module table. The pid is the only thing that distinguishes one process's
 # records from another's after the merge, because `seq` restarts per process and
@@ -167,6 +178,12 @@ class ApiCall:
     retval: int | None = None
     out_strings: dict[int, str] = field(default_factory=dict)
     pid: int | None = None
+    # The client's own region answer for this call site: (index, offset), or
+    # None when the site was in a module or in no tracked region. Resolving
+    # against this rather than re-deriving by address on the host matters once
+    # a region has been freed and another allocated over it, because only the
+    # client saw the table in the state it had at the call.
+    region_tag: tuple[int, int] | None = None
 
     @property
     def returned(self) -> bool:
@@ -206,16 +223,13 @@ class RegionRecord:
     """One region the sample allocated at run time, as the client saw it.
 
     Code in such a region belongs to no module, so its only address-based
-    identity is the raw runtime address -- which the OS picks afresh each run,
-    making a coverage set read every anon key as new. `site` is the pc that
-    called the allocator, which DOES live at a fixed offset in the binary, and
-    `parent` is the region that pc itself fell in, or None when the allocator
-    ran from a loaded module.
+    identity is the raw runtime address the OS picks afresh each run. `site` is
+    the pc that called the allocator, which DOES sit at a fixed offset in the
+    binary, and `parent` is the region that pc itself fell in, or None when the
+    allocator ran from a loaded module.
 
-    Those two fields are what let the host name a region by how it was made
-    rather than by where it landed, and `parent` is what makes a multi-stage
-    unpacker compose: the second stage's allocator sits in the first stage's
-    region, whose own identity is already stable.
+    `index` is the client's per-PROCESS index, so it is unique only within a
+    pid. Every lookup must match on both, which is why `pid` is carried here.
     """
 
     seq: int
@@ -473,6 +487,9 @@ def parse_drtrace_lines(lines: Iterable[str], max_records: int | None = None) ->
                     "args": {int(i): int(v, 16) for i, v in _ARG_RE.findall(tail)},
                     "arg_strings": at_call,
                 }
+                rgn_m = _RGN_RE.search(tail)
+                if rgn_m:
+                    entry["region_tag"] = (int(rgn_m.group(1)), int(rgn_m.group(2), 16))
                 stack = pending.setdefault(entry["tid"], [])
                 # Collapse a forwarder hop. Several system DLLs export one name
                 # at different addresses, the outer tail-jumping to the inner
@@ -557,6 +574,7 @@ def parse_drtrace_lines(lines: Iterable[str], max_records: int | None = None) ->
                             return_seq=int(m.group(1)),
                             retval=int(m.group(5), 16),
                             out_strings=at_return,
+                            region_tag=entry.get("region_tag"),
                         )
                     )
                 total += 1
@@ -565,19 +583,25 @@ def parse_drtrace_lines(lines: Iterable[str], max_records: int | None = None) ->
         if head == "A":
             m = _A_RE.match(stripped)
             if m:
-                parent = None if m.group(7) == "-" else int(m.group(7))
-                trace.regions.append(
-                    RegionRecord(
-                        seq=int(m.group(1)),
-                        tid=int(m.group(2)),
-                        index=int(m.group(3)),
-                        base=int(m.group(4), 16),
-                        size=int(m.group(5), 16),
-                        site=int(m.group(6), 16),
-                        parent=parent,
+                base, size = int(m.group(4), 16), int(m.group(5), 16)
+                # An implausible extent would make contains() swallow every
+                # anonymous site in the trace, so it is rejected the same way
+                # an implausible module extent is.
+                if 0 < size <= MAX_REGION_EXTENT:
+                    trace.regions.append(
+                        RegionRecord(
+                            seq=int(m.group(1)),
+                            tid=int(m.group(2)),
+                            index=int(m.group(3)),
+                            base=base,
+                            size=size,
+                            site=int(m.group(6), 16),
+                            parent=None if m.group(7) == "-" else int(m.group(7)),
+                        )
                     )
-                )
-                total += 1
+                    total += 1
+                else:
+                    trace.dropped += 1
             else:
                 trace.dropped += 1
             continue
@@ -611,6 +635,7 @@ def parse_drtrace_lines(lines: Iterable[str], max_records: int | None = None) ->
                     site=entry["site"],
                     args=entry["args"],
                     arg_strings=entry["arg_strings"],
+                    region_tag=entry.get("region_tag"),
                 )
             )
     trace.calls.sort(key=lambda c: c.seq)
@@ -682,6 +707,7 @@ def parse_drtrace_files(paths: Iterable[Path], max_records: int | None = None) -
         merged.calls.extend(part.calls)
         merged.comparisons.extend(part.comparisons)
         merged.blocks.extend(part.blocks)
+        merged.regions.extend(part.regions)
         merged.capped.extend(part.capped)
         merged.cmp_capped.extend(part.cmp_capped)
         merged.records_consumed += part.records_consumed
@@ -690,4 +716,8 @@ def parse_drtrace_files(paths: Iterable[Path], max_records: int | None = None) -
 
     merged.modules.sort(key=lambda m: m.seq)
     merged.calls.sort(key=lambda c: c.seq)
+    # Regions are merged from per-thread files, so file order is lexicographic
+    # by tid rather than meaningful. Sorting by (pid, index) puts each process's
+    # regions in the client's own allocation order, which is what index means.
+    merged.regions.sort(key=lambda r: (r.pid or 0, r.index))
     return merged
