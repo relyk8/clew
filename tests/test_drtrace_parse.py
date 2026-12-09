@@ -656,7 +656,13 @@ def test_regions_survive_the_production_parse_path(tmp_path):
     )
     trace = parse_drtrace_files([log])
     assert len(trace.regions) == 1
-    assert trace.regions[0].pid == 7
+    region = trace.regions[0]
+    assert region.pid == 7
+    # The name is the field this parser exists to carry, so assert it rather
+    # than treating the hex in the fixture as decoration.
+    assert region.name == "R1!s.exe!1234"
+    assert region.parent is None
+    assert (region.base, region.size, region.site) == (0x00DB0000, 0x10000, 0x00401234)
     # The client's own region answer reaches the ApiCall, so a consumer can
     # resolve it instead of re-deriving membership by address.
     assert trace.calls[0].region_tag == (0, 0x7)
