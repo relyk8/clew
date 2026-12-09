@@ -54,6 +54,17 @@ _R_RE = re.compile(
 # control enters a block in a scoped module, so the stream carries distinct
 # blocks, not hits. v1 logs have none and parse unchanged.
 _B_RE = re.compile(r"^B\s+seq=(\d+)\s+T(\d+)\s+pc=(0x[0-9a-fA-F]+)\s*$")
+
+# A region the sample allocated at run time. `site` is the pc that called the
+# allocator and `parent` is the region that pc itself fell in, which is what
+# lets a multi-stage unpacker's regions compose into one stable identity.
+_A_RE = re.compile(
+    r"^A\s+seq=(\d+)\s+T(\d+)\s+rgn=(\d+)\s+base=(0x[0-9a-fA-F]+)"
+    r"\s+size=(0x[0-9a-fA-F]+)\s+site=(0x[0-9a-fA-F]+)\s+parent=(-|\d+)\s*$"
+)
+
+# `rgn=<idx>+0x<off>` on a C record: this call site sits inside that region.
+_RGN_RE = re.compile(r"\brgn=(\d+)\+(0x[0-9a-fA-F]+)\b")
 # Every log file opens with `# drtrace v1 pid=<n> tid=<n>`, or `... modules` for
 # the module table. The pid is the only thing that distinguishes one process's
 # records from another's after the merge, because `seq` restarts per process and
@@ -191,6 +202,36 @@ class CmpCapNotice:
 
 
 @dataclass(frozen=True)
+class RegionRecord:
+    """One region the sample allocated at run time, as the client saw it.
+
+    Code in such a region belongs to no module, so its only address-based
+    identity is the raw runtime address -- which the OS picks afresh each run,
+    making a coverage set read every anon key as new. `site` is the pc that
+    called the allocator, which DOES live at a fixed offset in the binary, and
+    `parent` is the region that pc itself fell in, or None when the allocator
+    ran from a loaded module.
+
+    Those two fields are what let the host name a region by how it was made
+    rather than by where it landed, and `parent` is what makes a multi-stage
+    unpacker compose: the second stage's allocator sits in the first stage's
+    region, whose own identity is already stable.
+    """
+
+    seq: int
+    tid: int
+    index: int
+    base: int
+    size: int
+    site: int
+    parent: int | None = None
+    pid: int | None = None
+
+    def contains(self, address: int) -> bool:
+        return self.base <= address < self.base + self.size
+
+
+@dataclass(frozen=True)
 class BlockRecord:
     """One basic block the sample executed, logged once on first entry.
 
@@ -234,6 +275,7 @@ class Trace:
     comparisons: list[CmpRecord] = field(default_factory=list)
     # Distinct basic blocks the sample executed (client v2). Empty for a v1 log.
     blocks: list[BlockRecord] = field(default_factory=list)
+    regions: list[RegionRecord] = field(default_factory=list)
     capped: list[CappedNotice] = field(default_factory=list)
     cmp_capped: list[CmpCapNotice] = field(default_factory=list)
     # Whether the record cap stopped the parse. Without it a budget-truncated
@@ -520,6 +562,26 @@ def parse_drtrace_lines(lines: Iterable[str], max_records: int | None = None) ->
                 total += 1
             continue
 
+        if head == "A":
+            m = _A_RE.match(stripped)
+            if m:
+                parent = None if m.group(7) == "-" else int(m.group(7))
+                trace.regions.append(
+                    RegionRecord(
+                        seq=int(m.group(1)),
+                        tid=int(m.group(2)),
+                        index=int(m.group(3)),
+                        base=int(m.group(4), 16),
+                        size=int(m.group(5), 16),
+                        site=int(m.group(6), 16),
+                        parent=parent,
+                    )
+                )
+                total += 1
+            else:
+                trace.dropped += 1
+            continue
+
         if head == "B":
             m = _B_RE.match(stripped)
             if m:
@@ -564,6 +626,7 @@ def parse_drtrace_lines(lines: Iterable[str], max_records: int | None = None) ->
         trace.calls[:] = [replace(c, pid=pid) for c in trace.calls]
         trace.comparisons[:] = [replace(r, pid=pid) for r in trace.comparisons]
         trace.blocks[:] = [replace(b, pid=pid) for b in trace.blocks]
+        trace.regions[:] = [replace(r, pid=pid) for r in trace.regions]
 
     if forwarder_hops:
         logger.debug(
