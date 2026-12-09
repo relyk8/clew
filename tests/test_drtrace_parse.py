@@ -650,7 +650,7 @@ def test_regions_survive_the_production_parse_path(tmp_path):
     log = tmp_path / "drtrace.7.9.log"
     log.write_text(
         "# drtrace v3 pid=7 tid=9\n"
-        "A seq=2 T9 rgn=0 base=0x00db0000 size=0x10000 site=0x00401234 parent=-\n"
+        "A seq=2 T9 rgn=0 base=0x00db0000 size=0x10000 site=0x00401234 parent=- name=523121732e6578652131323334\n"
         "C seq=3 T9 api=GetTickCount site=0x00db0007 rgn=0+0x7 a0=0x0\n"
         "R seq=4 T9 api=GetTickCount site=0x00db0007 rv=0x1\n"
     )
@@ -670,7 +670,7 @@ def test_region_tag_reaches_a_call_still_in_flight(tmp_path):
     log = tmp_path / "drtrace.7.9.log"
     log.write_text(
         "# drtrace v3 pid=7 tid=9\n"
-        "A seq=2 T9 rgn=0 base=0x00db0000 size=0x10000 site=0x00401234 parent=-\n"
+        "A seq=2 T9 rgn=0 base=0x00db0000 size=0x10000 site=0x00401234 parent=- name=523121732e6578652131323334\n"
         "C seq=3 T9 api=Sleep site=0x00db0100 rgn=0+0x100 a0=0x0\n"
     )
     trace = parse_drtrace_files([log])
@@ -690,8 +690,8 @@ def test_an_implausible_region_extent_is_rejected():
     trace = parse_drtrace_lines(
         [
             "# drtrace v3 pid=7 tid=9",
-            "A seq=2 T9 rgn=0 base=0x0 size=0xffffffffff site=0x00401234 parent=-",
-            "A seq=3 T9 rgn=1 base=0x00db0000 size=0x0 site=0x00401234 parent=-",
+            "A seq=2 T9 rgn=0 base=0x0 size=0xffffffffff site=0x00401234 parent=- name=523121732e6578652131323334",
+            "A seq=3 T9 rgn=1 base=0x00db0000 size=0x0 site=0x00401234 parent=- name=523121732e6578652131323334",
             "A malformed",
         ]
     )

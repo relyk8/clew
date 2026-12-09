@@ -61,7 +61,8 @@ _B_RE = re.compile(r"^B\s+seq=(\d+)\s+T(\d+)\s+pc=(0x[0-9a-fA-F]+)\s*$")
 # compose into one stable name.
 _A_RE = re.compile(
     r"^A\s+seq=(\d+)\s+T(\d+)\s+rgn=(\d+)\s+base=(0x[0-9a-fA-F]+)"
-    r"\s+size=(0x[0-9a-fA-F]+)\s+site=(0x[0-9a-fA-F]+)\s+parent=(-|\d+)\s*$"
+    r"\s+size=(0x[0-9a-fA-F]+)\s+site=(0x[0-9a-fA-F]+)\s+parent=(-|\d+)"
+    r"\s+name=([0-9a-fA-F]*)\s*$"
 )
 
 # `rgn=<idx>+0x<off>` on a C record: the client's own answer for which region
@@ -230,6 +231,15 @@ class RegionRecord:
 
     `index` is the client's per-PROCESS index, so it is unique only within a
     pid. Every lookup must match on both, which is why `pid` is carried here.
+
+    `name` is the region's stable identity, composed BY THE CLIENT and read
+    here verbatim. The host does not build it, because the client is the side
+    that must recognise it: a directive names a call site, and only code
+    running at the moment of the call can map an address to a region. A name
+    invented here could never be matched there, so every directive on unpacked
+    code would be written and then silently never applied. None means the
+    client found nothing stable to build on, and the site falls back to its
+    unstable address identity.
     """
 
     seq: int
@@ -239,6 +249,7 @@ class RegionRecord:
     size: int
     site: int
     parent: int | None = None
+    name: str | None = None
     pid: int | None = None
 
     def contains(self, address: int) -> bool:
@@ -597,6 +608,7 @@ def parse_drtrace_lines(lines: Iterable[str], max_records: int | None = None) ->
                             size=size,
                             site=int(m.group(6), 16),
                             parent=None if m.group(7) == "-" else int(m.group(7)),
+                            name=decode_hex_string("region name", m.group(8)),
                         )
                     )
                     total += 1
