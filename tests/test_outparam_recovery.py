@@ -81,3 +81,31 @@ def test_non_string_value_is_skipped():
     }
     _fill_outparam_retarget(candidate, [_cmp("equality", "5", "5")])
     assert candidate["candidate_values"][0]["retarget_to"] is None
+
+
+def test_contains_blocklist_orientation_recovers_and_is_truly_clean():
+    # Buffer is the NEEDLE: the check is `blocklist contains buffer`. A recovered
+    # value must not be a substring of the blocklist, or it still fires.
+    rt = _retarget("host", [_cmp("contains", "User,host,sandbox", "host")])
+    assert rt is not None and rt not in "User,host,sandbox"
+
+
+def test_contains_blocklist_mixed_check_no_false_clean():
+    # The regression hunt 3 found: an equality forces a search, and the earlier
+    # code returned a seed that the blocklist-contains check still accepts.
+    rt = _retarget(
+        "sand",
+        [_cmp("contains", "User,sandbox,host", "sand"), _cmp("equality", "sand", "sand")],
+    )
+    assert rt is None or (rt not in "User,sandbox,host" and rt != "sand")
+
+
+def test_non_string_comparand_declines_without_crashing():
+    # A non-string operand (schema drift) must not raise and must decline.
+    rt = _retarget("VBOXHOST", [_cmp("contains", "VBOXHOST", 5)])
+    assert rt is None
+
+
+def test_null_comparand_on_an_involving_check_declines():
+    rt = _retarget("MYPC", [_cmp("equality", "MYPC", None)])
+    assert rt is None

@@ -819,9 +819,13 @@ def _predicate_clean(text: str, operator: str, comparand: str) -> bool:
     """True when `text` makes this check NOT fire.
 
     Mirrors branch_side_values' convention that a check fires when its comparison
-    holds: an equality check fires on a match, so a clean value differs; an
-    inequality check fires on a mismatch, so a clean value equals; a containment
-    check fires on a substring, so a clean value omits it.
+    holds. Equality fires on a match, so a clean value differs; inequality fires
+    on a mismatch, so a clean value equals. Containment is asymmetric, so it has
+    two forms keyed by which operand the buffer was: "contains" means the buffer
+    is the haystack (the check is `buffer contains comparand`, fired by holding
+    the substring, so a clean value omits it); "contained_by" means the buffer is
+    the needle (the check is `comparand contains buffer`, as in a blocklist
+    membership test, so a clean value is not a substring of the comparand).
     """
     if operator == "equality":
         return text != comparand
@@ -829,6 +833,8 @@ def _predicate_clean(text: str, operator: str, comparand: str) -> bool:
         return text == comparand
     if operator == "contains":
         return comparand not in text
+    if operator == "contained_by":
+        return text not in comparand
     return False
 
 
@@ -846,16 +852,23 @@ def _forbidden_predicates(comparisons: list[dict], observed: str) -> list[tuple[
         a = comparison.get("cmp_operand_a")
         b = comparison.get("cmp_operand_b")
         if observed == a:
-            comparand = b
+            comparand, buffer_is_haystack = b, True
         elif observed == b:
-            comparand = a
+            comparand, buffer_is_haystack = a, False
         else:
             continue
-        if comparand is None:
-            continue
         operator = comparison.get("comparison_operator")
-        if operator not in _STRING_OPERATORS:
+        # An involving comparison we cannot turn into a usable predicate (an
+        # unmodellable operator, or an operand that is not a concrete string)
+        # voids the whole candidate: declining is safe, where skipping it would
+        # risk emitting a value that still trips that check.
+        if operator not in _STRING_OPERATORS or not isinstance(comparand, str):
             return None
+        # Containment is asymmetric. When the buffer was the needle (operand b of
+        # `a contains b`), the check is `comparand contains buffer`, so the clean
+        # test is "buffer is not a substring of the comparand", a distinct form.
+        if operator == "contains" and not buffer_is_haystack:
+            operator = "contained_by"
         predicates.append((operator, comparand))
     return predicates
 
