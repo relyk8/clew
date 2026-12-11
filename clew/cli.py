@@ -895,6 +895,7 @@ def _cmd_static(args) -> int:
 
 def _logs_from_dir(log_dir: Path) -> tuple[list[Path], str | None]:
     """(logs, kind) for a local directory. drtrace wins when both are present."""
+    from clew.channels.cape.drtrace_parse import trace_logs_in_read_order
     from clew.channels.cape.client import CapeError
 
     # Readability checked once, not left to the glob. `pathlib.Path.glob`
@@ -916,9 +917,7 @@ def _logs_from_dir(log_dir: Path) -> tuple[list[Path], str | None]:
         # PCs unrebased, so comparisons attach to the wrong static call sites.
         # Measured on the same logs under the same cap: this path got 0 modules
         # and no main module where the client path got both.
-        logs = sorted(
-            log_dir.glob(f"{kind}.*.log"), key=lambda q: ("modules" not in q.name, q.name)
-        )
+        logs = trace_logs_in_read_order(log_dir.glob(f"{kind}.*.log"))
         if logs:
             return logs, kind
     return [], None

@@ -264,6 +264,8 @@ class CapeClient:
         present: a guest with both clients deployed would otherwise silently
         correlate against the older, comparison-only logs.
         """
+        from clew.channels.cape.drtrace_parse import trace_logs_in_read_order
+
         files_dir = Path(storage_root) / str(task_id) / "files"
         # A missing directory is a wrong task id or a wrong --storage-root, not
         # a task whose instrumentation produced nothing. `glob` on a path that
@@ -302,10 +304,7 @@ class CapeClient:
                 # main_module unresolvable and PCs pass through unrebased. The
                 # table is a handful of lines per process and the thread logs
                 # run to hundreds of MB.
-                logs = sorted(
-                    files_dir.glob(f"{kind}.*.log"),
-                    key=lambda q: ("modules" not in q.name, q.name),
-                )
+                logs = trace_logs_in_read_order(files_dir.glob(f"{kind}.*.log"))
                 if logs:
                     return logs, kind
             return [], None

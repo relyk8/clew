@@ -716,3 +716,60 @@ def test_the_region_cap_notice_is_surfaced(tmp_path):
     trace = parse_drtrace_files([log])
     assert trace.rgn_capped == 4096
     assert trace.dropped == 0
+
+
+def test_the_module_table_is_read_before_the_thread_logs(tmp_path):
+    """Under a record budget the table must be read first or it is lost.
+
+    `drtrace.<pid>.modules.log` sorts after every numeric tid, and the logs
+    share one budget, so a plain name sort spends the whole budget on thread
+    logs and never reaches the table. Losing it is not losing modules: every
+    call site in the run falls back to its raw runtime address, the one
+    identity that does not survive to the next detonation.
+    """
+    from clew.channels.cape.drtrace_parse import (
+        parse_drtrace_files,
+        trace_logs_in_read_order,
+    )
+
+    mod = "s.exe".encode().hex()
+    (tmp_path / "drtrace.740.modules.log").write_text(
+        "# drtrace pid=740\n"
+        f"M seq=1 base=0x00400000 end=0x0049a000 name={mod}\n",
+        encoding="utf-8",
+    )
+    busy = ["# drtrace pid=740 tid=9"]
+    for i in range(2, 60):
+        busy.append(f"C seq={i} T9 api=Sleep site=0x0040{i:04x} a0=0x0")
+    (tmp_path / "drtrace.740.9.log").write_text("\n".join(busy) + "\n", encoding="utf-8")
+
+    paths = list(tmp_path.glob("drtrace.*.log"))
+    cap = 20  # smaller than the thread log, as a real budget is
+
+    lost = parse_drtrace_files(sorted(paths), max_records=cap)
+    assert lost.modules == []
+
+    kept = parse_drtrace_files(trace_logs_in_read_order(paths), max_records=cap)
+    assert [m.name for m in kept.modules] == ["s.exe"]
+
+    # Both orders hit the budget, so the difference is the order and not the
+    # amount of input.
+    assert lost.truncated and kept.truncated
+
+
+def test_every_reader_orders_the_logs_the_same_way():
+    """Four copies of this rule existed in two spellings.
+
+    A sort key that disagrees between the reader that measures a run and the
+    reader that shows it to the model is invisible until their answers differ,
+    so the rule has one implementation and these are its callers.
+    """
+    import inspect
+
+    from clew.channels.cape import client as cape_client
+    from clew import cli as clew_cli
+
+    for module in (cape_client, clew_cli):
+        source = inspect.getsource(module)
+        assert "trace_logs_in_read_order(" in source
+        assert "modules\" not in" not in source

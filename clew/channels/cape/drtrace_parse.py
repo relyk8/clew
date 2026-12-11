@@ -684,6 +684,24 @@ def parse_drtrace_lines(lines: Iterable[str], max_records: int | None = None) ->
     return trace
 
 
+def trace_logs_in_read_order(paths: Iterable[Path]) -> list[Path]:
+    """Trace logs ordered so the module table is read first.
+
+    The logs share one record budget, and `drtrace.<pid>.modules.log` sorts
+    after every numeric tid under a plain name sort. A truncated trace
+    therefore dropped the module table entirely, which sends every call site
+    in the run to its raw runtime address: the one identity that does not
+    survive to the next detonation.
+
+    One implementation on purpose. The rule had four copies in two different
+    spellings, and a sort key that disagrees between the reader that measures a
+    run and the reader that shows it to the model is invisible until the two
+    answers differ. `.modules.` rather than `modules` because a tid is always
+    decimal, so only the table's own filename can match.
+    """
+    return sorted(paths, key=lambda p: (".modules." not in p.name, p.name))
+
+
 def parse_drtrace_files(paths: Iterable[Path], max_records: int | None = None) -> Trace:
     """Read and merge drtrace logs. One unreadable file is skipped.
 
