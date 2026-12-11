@@ -71,6 +71,7 @@ _RGN_RE = re.compile(r"\brgn=(\d+)\+(0x[0-9a-fA-F]+)\b")
 
 # The region table saturated; every later region is untracked.
 _RGNCAPPED_RE = re.compile(r"^#\s*rgncapped\s+after\s+(\d+)\s+regions\s*$")
+_RGNAMBIG_RE = re.compile(r"^#\s*rgnambig\s+rgn=(\d+)\s*$")
 
 # A region claiming more than this is not credible and would make contains()
 # swallow every anonymous site in the trace. The sample chooses the size
@@ -307,6 +308,17 @@ class Trace:
     # consumer that treated a quiet log as "the sample allocated nothing"
     # would be wrong, which is why the notice is surfaced rather than skipped.
     rgn_capped: int | None = None
+    # Regions whose NAME the client reports as order-dependent, as (pid, index).
+    #
+    # The name is composed from the instruction that entered the region, and
+    # two cases make which instruction that is a property of the host's
+    # scheduling rather than of the sample: two threads entering their own
+    # buffers from one instruction get an ordinal in arrival order, and one
+    # allocation entered from two instructions is named after whichever block
+    # DR built first. The coverage is real and its offsets are stable, so
+    # these are reported rather than dropped, but a key on such a name cannot
+    # be compared across detonations.
+    rgn_ambiguous: set[tuple[int | None, int]] = field(default_factory=set)
     capped: list[CappedNotice] = field(default_factory=list)
     cmp_capped: list[CmpCapNotice] = field(default_factory=list)
     # Whether the record cap stopped the parse. Without it a budget-truncated
@@ -415,6 +427,10 @@ def parse_drtrace_lines(lines: Iterable[str], max_records: int | None = None) ->
             m = _RGNCAPPED_RE.match(stripped)
             if m:
                 trace.rgn_capped = int(m.group(1))
+                continue
+            m = _RGNAMBIG_RE.match(stripped)
+            if m:
+                trace.rgn_ambiguous.add((pid, int(m.group(1))))
                 continue
             m = _CAPPED_RE.match(stripped)
             if m:
@@ -750,6 +766,7 @@ def parse_drtrace_files(paths: Iterable[Path], max_records: int | None = None) -
         merged.regions.extend(part.regions)
         if part.rgn_capped is not None:
             merged.rgn_capped = max(merged.rgn_capped or 0, part.rgn_capped)
+        merged.rgn_ambiguous |= part.rgn_ambiguous
         merged.capped.extend(part.capped)
         merged.cmp_capped.extend(part.cmp_capped)
         merged.records_consumed += part.records_consumed

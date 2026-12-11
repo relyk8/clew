@@ -803,3 +803,56 @@ def test_every_filename_the_client_can_emit_orders_correctly():
         )
     ]
     assert [".modules." in n for n in ordered] == [True, True, False, False, False]
+
+
+def test_the_region_ambiguity_notice_is_surfaced():
+    """A quiet log must be distinguishable from one that reported instability.
+
+    The client emits this when a region's name came from host scheduling
+    rather than from the sample, which makes a coverage key on that name
+    incomparable across detonations. Skipping the notice would leave the key
+    looking as good as any other.
+    """
+    from clew.channels.cape.drtrace_parse import parse_drtrace_lines
+
+    name = "R1!s.exe!1234".encode().hex()
+    base = [
+        "# drtrace v3 pid=740 tid=9",
+        f"A seq=1 T9 rgn=0 base=0x2000000 size=0x1000 site=0x00401234 parent=- name={name}",
+    ]
+    assert parse_drtrace_lines(base).rgn_ambiguous == set()
+
+    flagged = parse_drtrace_lines([*base, "# rgnambig rgn=0"])
+    assert flagged.rgn_ambiguous == {(740, 0)}
+    # The region itself is still parsed: the name is reported as unstable, not
+    # withheld, because the offsets it carries are correct.
+    assert [r.name for r in flagged.regions] == ["R1!s.exe!1234"]
+
+
+def test_the_region_ambiguity_notice_survives_the_merge(tmp_path):
+    """Per-file state that is not merged is state that does not exist.
+
+    The notice is written by the thread that observed the race, so it arrives
+    in one file while the call it concerns can be in another. Omitting the
+    merge is how the region table itself was once inert in production while
+    every single-file test passed.
+    """
+    from clew.channels.cape.drtrace_parse import parse_drtrace_files
+
+    name = "R1!s.exe!1234".encode().hex()
+    (tmp_path / "drtrace.740.9.log").write_text(
+        "# drtrace v3 pid=740 tid=9\n"
+        f"A seq=1 T9 rgn=0 base=0x2000000 size=0x1000 site=0x00401234 parent=- name={name}\n"
+        "# rgnambig rgn=0\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "drtrace.740.10.log").write_text(
+        "# drtrace v3 pid=740 tid=10\n"
+        "C seq=2 T10 api=RegOpenKeyExW site=0x2000040 rgn=0+0x40\n"
+        "R seq=3 T10 api=RegOpenKeyExW site=0x2000040 rv=0x0\n",
+        encoding="utf-8",
+    )
+
+    merged = parse_drtrace_files(sorted(tmp_path.glob("drtrace.*.log")))
+    assert merged.rgn_ambiguous == {(740, 0)}
+    assert len(merged.calls) == 1
