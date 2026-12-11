@@ -109,3 +109,17 @@ def test_non_string_comparand_declines_without_crashing():
 def test_null_comparand_on_an_involving_check_declines():
     rt = _retarget("MYPC", [_cmp("equality", "MYPC", None)])
     assert rt is None
+
+
+def test_case_insensitive_blocklist_has_no_false_clean():
+    # Windows name checks are usually case-insensitive; a recovered value must not
+    # match the blocklist under casefold either, or it still fires.
+    rt = _retarget("SANDBOX", [_cmp("contains", "USER,SANDBOX", "SANDBOX")])
+    assert rt is None or rt.casefold() not in "USER,SANDBOX".casefold()
+
+
+def test_case_insensitive_equality_recovers_a_distinct_value():
+    # Treated as firing even though the case differs, and the recovered value
+    # differs even under casefold.
+    rt = _retarget("sandbox", [_cmp("equality", "sandbox", "SANDBOX")])
+    assert rt is not None and rt.casefold() != "sandbox".casefold()

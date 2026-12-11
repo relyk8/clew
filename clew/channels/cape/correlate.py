@@ -827,14 +827,22 @@ def _predicate_clean(text: str, operator: str, comparand: str) -> bool:
     the needle (the check is `comparand contains buffer`, as in a blocklist
     membership test, so a clean value is not a substring of the comparand).
     """
+    # The schema's operators do not record case sensitivity, and most Windows
+    # string checks are case-insensitive (lstrcmpiW, StrStrIW, _wcsicmp), so a
+    # clean value must not trip the check under either reading. For the
+    # forbidding predicates (equality differs, containment absent) the
+    # case-insensitive test is the stricter one and is required; the matching
+    # predicate (inequality equals) stays exact, which also clears a
+    # case-insensitive check. A Phase-2 capture that distinguishes case-sensitive
+    # from case-insensitive operators could make this exact rather than conservative.
     if operator == "equality":
-        return text != comparand
+        return text.casefold() != comparand.casefold()
     if operator == "inequality":
         return text == comparand
     if operator == "contains":
-        return comparand not in text
+        return comparand.casefold() not in text.casefold()
     if operator == "contained_by":
-        return text not in comparand
+        return text.casefold() not in comparand.casefold()
     return False
 
 
@@ -899,8 +907,9 @@ def _fill_outparam_retarget(candidate: dict, comparisons: list[dict]) -> None:
     For each string the buffer was observed to hold that a check fired on,
     `_passing_string` searches for a value clearing every observed check and
     fills it as the retarget target. A value the checks already pass needed no
-    retarget and is left alone, as is a candidate whose checks cannot be modelled
-    or admit no clean value.
+    retarget and is left alone, as is a value whose checks cannot be modelled or
+    admit no clean value. Each observed value is judged on its own involving
+    checks, so one unmodellable check does not block a sibling value's retarget.
     """
     for entry in candidate.get("candidate_values", []):
         value = entry.get("value")
