@@ -773,3 +773,33 @@ def test_every_reader_orders_the_logs_the_same_way():
         source = inspect.getsource(module)
         assert "trace_logs_in_read_order(" in source
         assert "modules\" not in" not in source
+
+
+def test_every_filename_the_client_can_emit_orders_correctly():
+    """Including the collision retries, which are a newer shape.
+
+    The client opens its logs REQUIRE_NEW so a reused pid or thread id cannot
+    truncate an earlier one's file, and falls back to a numbered name. A new
+    filename shape silently breaking the sort key is how the module table got
+    dropped in the first place.
+    """
+    from pathlib import Path
+
+    from clew.channels.cape.drtrace_parse import trace_logs_in_read_order
+
+    ordered = [
+        p.name
+        for p in trace_logs_in_read_order(
+            [
+                Path(n)
+                for n in (
+                    "drtrace.740.9.log",
+                    "drtrace.740.modules.log",
+                    "drtrace.740-1.modules.log",
+                    "drtrace.740.9-1.log",
+                    "drtrace.740.10.log",
+                )
+            ]
+        )
+    ]
+    assert [".modules." in n for n in ordered] == [True, True, False, False, False]
