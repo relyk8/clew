@@ -83,6 +83,9 @@ MAX_REGION_EXTENT = 0x4000_0000
 # records from another's after the merge, because `seq` restarts per process and
 # a thread id can be recycled by a later process in the same analysis.
 _HEADER_RE = re.compile(r"^#\s*drtrace\s+v\d+\s+pid=(\d+)")
+# `build=<id>` trails the header's other fields, so the prefix match above is
+# unaffected and a log written before the field existed still parses.
+_BUILD_RE = re.compile(r"\bbuild=([0-9a-f]+)")
 
 # Largest module extent accepted. Measured over 2,101 real module records: min
 # 24 KiB, median 496 KiB, p99 2.5 MiB, max 6.1 MiB. 512 MiB is about 80x the observed maximum, so it rejects nothing
@@ -319,6 +322,14 @@ class Trace:
     # these are reported rather than dropped, but a key on such a name cannot
     # be compared across detonations.
     rgn_ambiguous: set[tuple[int | None, int]] = field(default_factory=set)
+    # Which client build wrote these records, from the `build=` header field.
+    #
+    # A set, because a merged trace can in principle span files from different
+    # builds and more than one entry means exactly that, which should never
+    # happen and is worth seeing rather than averaging away. Empty for a log
+    # written before the field existed, which is itself the useful answer: that
+    # client was too old to say.
+    build_ids: set[str] = field(default_factory=set)
     capped: list[CappedNotice] = field(default_factory=list)
     cmp_capped: list[CmpCapNotice] = field(default_factory=list)
     # Whether the record cap stopped the parse. Without it a budget-truncated
@@ -423,6 +434,9 @@ def parse_drtrace_lines(lines: Iterable[str], max_records: int | None = None) ->
             m = _HEADER_RE.match(stripped)
             if m:
                 pid = int(m.group(1))
+                b = _BUILD_RE.search(stripped)
+                if b:
+                    trace.build_ids.add(b.group(1))
                 continue
             m = _RGNCAPPED_RE.match(stripped)
             if m:
@@ -767,6 +781,7 @@ def parse_drtrace_files(paths: Iterable[Path], max_records: int | None = None) -
         if part.rgn_capped is not None:
             merged.rgn_capped = max(merged.rgn_capped or 0, part.rgn_capped)
         merged.rgn_ambiguous |= part.rgn_ambiguous
+        merged.build_ids |= part.build_ids
         merged.capped.extend(part.capped)
         merged.cmp_capped.extend(part.cmp_capped)
         merged.records_consumed += part.records_consumed

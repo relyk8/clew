@@ -856,3 +856,53 @@ def test_the_region_ambiguity_notice_survives_the_merge(tmp_path):
     merged = parse_drtrace_files(sorted(tmp_path.glob("drtrace.*.log")))
     assert merged.rgn_ambiguous == {(740, 0)}
     assert len(merged.calls) == 1
+
+
+def test_the_client_build_id_is_read_from_the_header():
+    """A log must say which build wrote it, and an old log must still parse.
+
+    The `v<N>` in the header is the record format version and changes only when
+    the format does, so it cannot distinguish a current client from one that
+    predates a whole feature. `build=` can, and it trails the other header
+    fields so a client too old to emit it is still parsed, reporting no build
+    id rather than failing.
+    """
+    from clew.channels.cape.drtrace_parse import parse_drtrace_lines
+
+    current = parse_drtrace_lines(
+        [
+            "# drtrace v3 pid=740 tid=9 build=752062d0ffa7",
+            "C seq=1 T9 api=Sleep site=0x00401000 a0=0x0",
+        ]
+    )
+    assert current.build_ids == {"752062d0ffa7"}
+    assert current.calls[0].pid == 740  # the prefix match is unaffected
+
+    ancient = parse_drtrace_lines(
+        ["# drtrace v1 pid=740 tid=9", "C seq=1 T9 api=Sleep site=0x00401000 a0=0x0"]
+    )
+    assert ancient.build_ids == set()
+    assert ancient.calls[0].pid == 740
+
+
+def test_two_builds_in_one_trace_are_both_reported(tmp_path):
+    """Merging logs from different builds should be visible, not averaged.
+
+    It should never happen, and if it does every count in the trace is drawn
+    from two different clients, so the merge keeps both ids rather than
+    picking one.
+    """
+    from clew.channels.cape.drtrace_parse import parse_drtrace_files
+
+    (tmp_path / "drtrace.740.9.log").write_text(
+        "# drtrace v3 pid=740 tid=9 build=aaaaaaaaaaaa\n"
+        "C seq=1 T9 api=Sleep site=0x00401000 a0=0x0\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "drtrace.740.10.log").write_text(
+        "# drtrace v3 pid=740 tid=10 build=bbbbbbbbbbbb\n"
+        "C seq=2 T10 api=Sleep site=0x00401000 a0=0x0\n",
+        encoding="utf-8",
+    )
+    merged = parse_drtrace_files(sorted(tmp_path.glob("drtrace.*.log")))
+    assert merged.build_ids == {"aaaaaaaaaaaa", "bbbbbbbbbbbb"}
