@@ -962,15 +962,28 @@ def test_the_notice_bound_survives_the_merge(tmp_path):
         + "# capped api=Sleep site=0x00401000 after 64\n" * (MAX_NOTICES + 1),
         encoding="utf-8",
     )
-    # Sorts after the noisy one, so "last file wins" would hide the flag.
+    # Sorts BEFORE the noisy one under a lexicographic sort ("10" < "9"), so
+    # the noisy file is read last and "last file wins" would still produce the
+    # right answer. The first version of this test had the premise inverted
+    # and so pinned nothing: deleting the `or` left it green.
     (tmp_path / "drtrace.740.10.log").write_text(
         "# drtrace v3 pid=740 tid=10\n"
         "C seq=1 T10 api=Sleep site=0x00401000 a0=0x0\n",
         encoding="utf-8",
     )
-    merged = parse_drtrace_files(sorted(tmp_path.glob("drtrace.*.log")))
+    logs = sorted(tmp_path.glob("drtrace.*.log"))
+    assert logs[-1].name == "drtrace.740.9.log", "premise: the noisy file is last"
+    merged = parse_drtrace_files(logs)
     assert merged.notices_capped is True
     assert len(merged.calls) == 1
+    # Reversed, so the noisy file is FIRST and a later clean file must not
+    # clear the flag. This is the direction the `or` actually guards.
+    merged = parse_drtrace_files(list(reversed(logs)))
+    assert merged.notices_capped is True
+    assert len(merged.calls) == 1
+    # And the bound itself holds across the merge, which is what makes it a
+    # bound rather than a per-file formality.
+    assert len(merged.capped) <= MAX_NOTICES
 
     # And a directory with no bound hit anywhere must not claim one.
     (tmp_path / "drtrace.740.9.log").write_text(
@@ -1024,3 +1037,119 @@ def test_a_sequence_number_past_two_billion_still_parses():
     assert negative.modules == []
     assert negative.calls == []
     assert negative.dropped == 2
+
+
+def test_the_notice_bound_is_a_budget_across_files(tmp_path):
+    """Per-file, the bound bounds nothing.
+
+    The client's own ceilings are 4096 notices per thread and 8192 per
+    process, both under the default, so a per-file check can never fire on a
+    well-behaved log while the merged list grows with the thread count the
+    sample chooses. Measured that way: 60 legitimate thread logs produced
+    245,760 notices against a declared bound of 100,000, and 300 of them
+    produced 335 MB, twice the figure the bound was introduced to fix.
+    """
+    from clew.channels.cape.cmplog_parse import MAX_NOTICES
+    from clew.channels.cape.drtrace_parse import parse_drtrace_files
+
+    per_file = 2_000
+    files = (MAX_NOTICES // per_file) + 3
+    for tid in range(files):
+        (tmp_path / f"drtrace.740.{tid:04d}.log").write_text(
+            f"# drtrace v3 pid=740 tid={tid}\n"
+            + "".join(
+                f"# vcapped pc=0x{i:08x} after 5 hits 3 distinct\n" for i in range(per_file)
+            ),
+            encoding="utf-8",
+        )
+    merged = parse_drtrace_files(sorted(tmp_path.glob("drtrace.*.log")))
+    assert len(merged.cmp_capped) <= MAX_NOTICES
+    assert merged.notices_capped is True
+    # Every individual file is well under the bound, so a per-file check
+    # could not have fired. That is the point.
+    assert per_file < MAX_NOTICES
+
+
+def test_an_over_long_number_cannot_crash_the_parse():
+    """`MAX_LINE_LEN` is 8192 and CPython refuses a decimal over 4300 digits,
+    so a line that passes the length gate could raise out of the parse, and
+    `parse_drtrace_files` catches only `OSError`."""
+    from clew.channels.cape.drtrace_parse import parse_drtrace_lines
+
+    # Each of these reaches an int() conversion.
+    for line in (
+        "# rgnambig rgn=" + "9" * 5_000,
+        "# rgncapped after " + "9" * 5_000 + " regions",
+        "# capped api=Sleep site=0x00401000 after " + "9" * 5_000,
+    ):
+        trace = parse_drtrace_lines(["# drtrace v3 pid=740 tid=9", line])
+        assert trace.rgn_ambiguous == set()
+
+    # A pid too long is refused outright rather than read as its first ten
+    # digits, so the records come back with pid None, which consumers handle.
+    trace = parse_drtrace_lines(
+        [
+            "# drtrace v3 pid=" + "9" * 5_000 + " tid=9",
+            "C seq=1 T9 api=Sleep site=0x00401000 a0=0x0",
+        ]
+    )
+    assert trace.calls[0].pid is None
+
+
+def test_the_log_order_is_total_not_merely_grouped():
+    """Without the secondary key the order within each group is glob order,
+    which is OS-dependent, so two readers of one directory can disagree."""
+    from pathlib import Path
+
+    from clew.channels.cape.drtrace_parse import trace_logs_in_read_order
+
+    names = [
+        "drtrace.740.9.log",
+        "drtrace.740.10.log",
+        "drtrace.740.modules.log",
+        "drtrace.740-1.modules.log",
+    ]
+    for attempt in (names, list(reversed(names)), sorted(names)):
+        ordered = [p.name for p in trace_logs_in_read_order(Path(n) for n in attempt)]
+        assert [".modules." in n for n in ordered] == [True, True, False, False]
+        # Deterministic regardless of the order they arrived in.
+        assert ordered == [
+            "drtrace.740-1.modules.log",
+            "drtrace.740.modules.log",
+            "drtrace.740.10.log",
+            "drtrace.740.9.log",
+        ], attempt
+
+
+def test_the_region_ambiguity_set_is_bounded_too():
+    """Its docstring claimed the client's region ceiling bounds it.
+
+    That is a claim about the client, not a property of the input, which is the
+    same mistake "they are few" was. Both components of the key are
+    attacker-chosen: the index is any decimal the regex accepts, and the pid is
+    re-read from every header line in the stream, so one index repeated under
+    many pids grows the set without bound.
+    """
+    from clew.channels.cape.cmplog_parse import MAX_NOTICES
+    from clew.channels.cape.drtrace_parse import parse_drtrace_lines
+
+    # Index varied under one pid.
+    many = ["# drtrace v3 pid=740 tid=9"]
+    many += [f"# rgnambig rgn={i}" for i in range(MAX_NOTICES + 2_000)]
+    trace = parse_drtrace_lines(many)
+    assert len(trace.rgn_ambiguous) <= MAX_NOTICES
+    assert trace.notices_capped is True
+
+    # One index under many pids, which is what falsifies the ceiling argument.
+    spread = []
+    for pid in range(MAX_NOTICES + 2_000):
+        spread.append(f"# drtrace v3 pid={pid} tid=9")
+        spread.append("# rgnambig rgn=0")
+    trace = parse_drtrace_lines(spread)
+    assert len(trace.rgn_ambiguous) <= MAX_NOTICES
+    assert trace.notices_capped is True
+
+    # A real trace is far under the bound and claims nothing.
+    trace = parse_drtrace_lines(["# drtrace v3 pid=740 tid=9", "# rgnambig rgn=0"])
+    assert trace.rgn_ambiguous == {(740, 0)}
+    assert trace.notices_capped is False

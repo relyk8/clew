@@ -71,8 +71,17 @@ _A_RE = re.compile(
 _RGN_RE = re.compile(r"\brgn=(\d+)\+(0x[0-9a-fA-F]+)\b")
 
 # The region table saturated; every later region is untracked.
-_RGNCAPPED_RE = re.compile(r"^#\s*rgncapped\s+after\s+(\d+)\s+regions\s*$")
-_RGNAMBIG_RE = re.compile(r"^#\s*rgnambig\s+rgn=(\d+)\s*$")
+# Every decimal capture that reaches `int()` is digit-bounded.
+#
+# `MAX_LINE_LEN` is 8192 while CPython refuses to convert a decimal string over
+# 4300 digits, so a line that passes the length gate could raise ValueError out
+# of the parse, and `parse_drtrace_files` catches only OSError. Ten digits
+# covers every value the client can emit: a pid, a thread id, a region index
+# bounded by RGN_SLOTS, and a 32-bit counter all fit.
+_DEC = r"(\d{1,10})"
+
+_RGNCAPPED_RE = re.compile(r"^#\s*rgncapped\s+after\s+" + _DEC + r"\s+regions\s*$")
+_RGNAMBIG_RE = re.compile(r"^#\s*rgnambig\s+rgn=" + _DEC + r"\s*$")
 
 # A region claiming more than this is not credible and would make contains()
 # swallow every anonymous site in the trace. The sample chooses the size
@@ -83,7 +92,10 @@ MAX_REGION_EXTENT = 0x4000_0000
 # the module table. The pid is the only thing that distinguishes one process's
 # records from another's after the merge, because `seq` restarts per process and
 # a thread id can be recycled by a later process in the same analysis.
-_HEADER_RE = re.compile(r"^#\s*drtrace\s+v\d+\s+pid=(\d+)")
+# The lookahead matters: without it a longer run of digits matches its first
+# ten and the pid parses to a truncated value, where refusing the header leaves
+# pid None, which every consumer already handles as "cannot be read".
+_HEADER_RE = re.compile(r"^#\s*drtrace\s+v\d+\s+pid=" + _DEC + r"(?!\d)")
 # `build=<id>` trails the header's other fields, so the prefix match above is
 # unaffected and a log written before the field existed still parses.
 _BUILD_RE = re.compile(r"\bbuild=([0-9a-f]+)")
@@ -97,7 +109,7 @@ _BUILD_RE = re.compile(r"\bbuild=([0-9a-f]+)")
 # stale file in that directory reaches the parser like any other.
 MAX_MODULE_EXTENT = 512 * 1024 * 1024
 
-_CAPPED_RE = re.compile(r"^#\s*capped\s+api=(\w{1,64})\s+site=(0x[0-9a-fA-F]+)\s+after\s+(\d+)")
+_CAPPED_RE = re.compile(r"^#\s*capped\s+api=(\w{1,64})\s+site=(0x[0-9a-fA-F]+)\s+after\s+(\d{1,10})")
 # The comparison bound's two markers. `vcapped` is written when a site first
 # saturates and is flushed immediately, so it survives a timeout-kill;
 # `cmphits` is the per-site summary written at thread exit and carries the final
@@ -105,10 +117,10 @@ _CAPPED_RE = re.compile(r"^#\s*capped\s+api=(\w{1,64})\s+site=(0x[0-9a-fA-F]+)\s
 # indistinguishable from one that genuinely only ever compared against that many
 # values, and the hit count is what separates a timing loop from a flag check.
 _VCAPPED_RE = re.compile(
-    r"^#\s*vcapped\s+pc=(0x[0-9a-fA-F]+)\s+after\s+(\d+)\s+hits\s+(\d+)\s+distinct"
+    r"^#\s*vcapped\s+pc=(0x[0-9a-fA-F]+)\s+after\s+(\d{1,10})\s+hits\s+(\d{1,10})\s+distinct"
 )
 _CMPHITS_RE = re.compile(
-    r"^#\s*cmphits\s+pc=(0x[0-9a-fA-F]+)\s+hits=(\d+)\s+distinct=(\d+)"
+    r"^#\s*cmphits\s+pc=(0x[0-9a-fA-F]+)\s+hits=(\d{1,10})\s+distinct=(\d{1,10})"
 )
 
 # a<i>=0x<hex>  -- one raw argument slot.
@@ -407,14 +419,28 @@ def _parse_strings(tail: str) -> tuple[dict[int, str], dict[int, str]]:
     return at_call, at_return
 
 
-def parse_drtrace_lines(lines: Iterable[str], max_records: int | None = None) -> Trace:
+def parse_drtrace_lines(
+    lines: Iterable[str],
+    max_records: int | None = None,
+    max_notices: int | None = None,
+) -> Trace:
     """Parse drtrace log lines into a `Trace`.
 
     Calls and returns are paired per thread with a stack, so a wrapped API that
     re-enters (or one wrapped API calling another) pairs correctly rather than by
     nearest-match. A call left unpaired keeps `returned == False`.
+
+    `max_notices` is the REMAINING notice budget, so `parse_drtrace_files` can
+    thread it across files the way it already threads `max_records`. A per-file
+    bound is no bound at all here: the client's own ceilings are 4096 notices
+    per thread and 8192 per process, both below the default, so a per-file
+    check can never fire on a well-behaved log while the merged list grows with
+    the thread count the sample chooses. Measured that way: 300 thread logs,
+    every one inside the client's ceilings, produced 2.4 million notices and
+    335 MB, which is twice the figure the bound was introduced to fix.
     """
     cap = MAX_RECORDS if max_records is None else max_records
+    ncap = MAX_NOTICES if max_notices is None else max_notices
     # <= 0, not == 0: a negative cap is a limit already exceeded, so it
     # discarded every record before the first was read. `-1` is the common
     # spelling of "no limit", and failing open is the safe direction for a
@@ -450,8 +476,10 @@ def parse_drtrace_lines(lines: Iterable[str], max_records: int | None = None) ->
             if m:
                 pid = int(m.group(1))
                 b = _BUILD_RE.search(stripped)
-                if b:
+                if b and len(trace.build_ids) < ncap:
                     trace.build_ids.add(b.group(1))
+                elif b:
+                    trace.notices_capped = True
                 continue
             m = _RGNCAPPED_RE.match(stripped)
             if m:
@@ -459,11 +487,14 @@ def parse_drtrace_lines(lines: Iterable[str], max_records: int | None = None) ->
                 continue
             m = _RGNAMBIG_RE.match(stripped)
             if m:
+                if len(trace.rgn_ambiguous) >= ncap:
+                    trace.notices_capped = True
+                    continue
                 trace.rgn_ambiguous.add((pid, int(m.group(1))))
                 continue
             m = _CAPPED_RE.match(stripped)
             if m:
-                if len(trace.capped) >= MAX_NOTICES:
+                if len(trace.capped) >= ncap:
                     trace.notices_capped = True
                     continue
                 trace.capped.append(
@@ -472,7 +503,7 @@ def parse_drtrace_lines(lines: Iterable[str], max_records: int | None = None) ->
                 continue
             m = _VCAPPED_RE.match(stripped)
             if m:
-                if len(trace.cmp_capped) >= MAX_NOTICES:
+                if len(trace.cmp_capped) >= ncap:
                     trace.notices_capped = True
                     continue
                 trace.cmp_capped.append(
@@ -486,7 +517,7 @@ def parse_drtrace_lines(lines: Iterable[str], max_records: int | None = None) ->
                 continue
             m = _CMPHITS_RE.match(stripped)
             if m:
-                if len(trace.cmp_capped) >= MAX_NOTICES:
+                if len(trace.cmp_capped) >= ncap:
                     trace.notices_capped = True
                     continue
                 trace.cmp_capped.append(
@@ -791,8 +822,20 @@ def parse_drtrace_files(paths: Iterable[Path], max_records: int | None = None) -
             break
         try:
             with Path(path).open(encoding="utf-8", errors="replace") as fh:
+                # The notice budget is threaded across files for the same
+                # reason the record budget is: the sample chooses its thread
+                # count, so a per-file bound bounds nothing.
                 part = parse_drtrace_lines(
-                    _bounded_lines(fh), max_records=0 if unlimited else cap - used
+                    _bounded_lines(fh),
+                    max_records=0 if unlimited else cap - used,
+                    max_notices=max(
+                        0,
+                        MAX_NOTICES
+                        - len(merged.capped)
+                        - len(merged.cmp_capped)
+                        - len(merged.rgn_ambiguous)
+                        - len(merged.build_ids),
+                    ),
                 )
         except OSError as exc:
             logger.warning("skipping unreadable drtrace file %s (%s)", path, exc)
