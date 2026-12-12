@@ -37,6 +37,21 @@ _KEPT_OPCODES = frozenset({"cmp", "test"})
 MAX_RECORDS = 5_000_000
 MAX_LINE_LEN = 8192
 
+MAX_NOTICES = 100_000
+"""Longest a single notice list may grow.
+
+Comment lines are deliberately not charged to the record budget, because the
+notices that report truncation must survive a truncated trace. That left them
+unbounded, and the client does not keep them few: `# applied` is written on
+every matching call by design, and the per-thread comparison notices are
+bounded per thread while the sample chooses its thread count. Measured: 1.2
+million notice lines charged one record and built 174 MB with `truncated`
+still False.
+
+Well above anything real (the largest trace on hand holds nine) and far below
+what hurts, so the bound is reported rather than silent when hit.
+"""
+
 # T<tid> pc=0x<hex> <opcode> <rest-of-operands>
 _LINE_RE = re.compile(r"^T(\d+)\s+pc=(0x[0-9a-fA-F]+)\s+(\S+)(.*)$")
 

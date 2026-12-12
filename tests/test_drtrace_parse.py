@@ -906,3 +906,121 @@ def test_two_builds_in_one_trace_are_both_reported(tmp_path):
     )
     merged = parse_drtrace_files(sorted(tmp_path.glob("drtrace.*.log")))
     assert merged.build_ids == {"aaaaaaaaaaaa", "bbbbbbbbbbbb"}
+
+
+def test_notice_lines_are_bounded_and_say_when_they_were():
+    """Comment lines are not charged to the record budget, and were unbounded.
+
+    They escape the budget on purpose: the notices that report truncation must
+    survive a truncated trace. The parser's own comment justified that with
+    "they are few", which is an assumption about the client rather than a
+    property of the input. `# applied` is written on every matching call by
+    design, and the per-thread comparison notices are bounded per thread while
+    the sample chooses how many threads to run. Measured before the bound: 1.2
+    million notice lines charged one record and built 174 MB of objects with
+    `truncated` still False.
+
+    The bound being hit is reported, because a sampled list presented as a
+    whole one is the failure this parser's caps exist to avoid.
+    """
+    from clew.channels.cape.cmplog_parse import MAX_NOTICES
+    from clew.channels.cape.drtrace_parse import parse_drtrace_lines
+
+    many = ["# drtrace v3 pid=740 tid=9"]
+    many += ["# capped api=Sleep site=0x00401000 after 64"] * (MAX_NOTICES + 5_000)
+    trace = parse_drtrace_lines(many, max_records=1)
+    assert len(trace.capped) == MAX_NOTICES
+    assert trace.notices_capped is True
+
+    # Under the bound nothing is lost and nothing is claimed.
+    few = ["# drtrace v3 pid=740 tid=9", "# capped api=Sleep site=0x00401000 after 64"]
+    trace = parse_drtrace_lines(few)
+    assert len(trace.capped) == 1
+    assert trace.notices_capped is False
+
+    # The region ambiguity set needs no bound: it is keyed on (pid, index), so
+    # the client's own region ceiling bounds it. Repeats must collapse.
+    repeats = ["# drtrace v3 pid=740 tid=9"] + ["# rgnambig rgn=0"] * 50_000
+    trace = parse_drtrace_lines(repeats)
+    assert trace.rgn_ambiguous == {(740, 0)}
+    assert trace.notices_capped is False
+
+
+def test_the_notice_bound_survives_the_merge(tmp_path):
+    """A bound hit in one file must not be hidden by the clean files beside it.
+
+    Per-file state that is not merged is state that does not exist, and the
+    noisy thread is exactly the one whose file a reader might not reach. The
+    earlier version of this test asserted the two parses separately and so
+    pinned nothing: deleting the merge left it green.
+    """
+    from clew.channels.cape.cmplog_parse import MAX_NOTICES
+    from clew.channels.cape.drtrace_parse import parse_drtrace_files
+
+    (tmp_path / "drtrace.740.9.log").write_text(
+        "# drtrace v3 pid=740 tid=9\n"
+        + "# capped api=Sleep site=0x00401000 after 64\n" * (MAX_NOTICES + 1),
+        encoding="utf-8",
+    )
+    # Sorts after the noisy one, so "last file wins" would hide the flag.
+    (tmp_path / "drtrace.740.10.log").write_text(
+        "# drtrace v3 pid=740 tid=10\n"
+        "C seq=1 T10 api=Sleep site=0x00401000 a0=0x0\n",
+        encoding="utf-8",
+    )
+    merged = parse_drtrace_files(sorted(tmp_path.glob("drtrace.*.log")))
+    assert merged.notices_capped is True
+    assert len(merged.calls) == 1
+
+    # And a directory with no bound hit anywhere must not claim one.
+    (tmp_path / "drtrace.740.9.log").write_text(
+        "# drtrace v3 pid=740 tid=9\n# capped api=Sleep site=0x00401000 after 64\n",
+        encoding="utf-8",
+    )
+    assert parse_drtrace_files(sorted(tmp_path.glob("drtrace.*.log"))).notices_capped is False
+
+
+def test_a_sequence_number_past_two_billion_still_parses():
+    """The client's counter is unsigned and printed `%u`, so every value it
+    can emit matches the readers' `seq=(\\d+)`.
+
+    It used to be signed and printed `%d`. Past 2^31 that writes a negative
+    number, and the failure is not a lost ordering: M, C, R, A and B all fail
+    to match and are counted as dropped, so every unpacked identity collapses
+    to a raw runtime address, while comparison records survive because their
+    seq is optional. The trace keeps its comparisons and silently loses
+    everything else.
+
+    A real packed sample reaches 17.8 million in seconds, since a sequence
+    number is spent on every executed comparison, so the old ceiling was about
+    120x away rather than unreachable.
+    """
+    from clew.channels.cape.drtrace_parse import parse_drtrace_lines
+
+    hi = 3_000_000_000  # above 2^31, inside what %u emits
+    trace = parse_drtrace_lines(
+        [
+            "# drtrace v3 pid=740 tid=9",
+            f"M seq={hi} base=0x00400000 end=0x0049a000 name={b's.exe'.hex()}",
+            f"C seq={hi + 1} T9 api=Sleep site=0x00401000 a0=0x0",
+            f"R seq={hi + 2} T9 api=Sleep site=0x00401000 rv=0x0",
+        ]
+    )
+    assert trace.dropped == 0
+    assert [m.name for m in trace.modules] == ["s.exe"]
+    assert len(trace.calls) == 1
+    assert trace.calls[0].seq == hi + 1
+
+    # The shape the client can no longer produce, kept as a guard: if it ever
+    # reappears the records are dropped, and that must stay visible rather
+    # than looking like a sample that did nothing.
+    negative = parse_drtrace_lines(
+        [
+            "# drtrace v3 pid=740 tid=9",
+            f"M seq=-2147483648 base=0x00400000 end=0x0049a000 name={b's.exe'.hex()}",
+            "C seq=-2147483647 T9 api=Sleep site=0x00401000 a0=0x0",
+        ]
+    )
+    assert negative.modules == []
+    assert negative.calls == []
+    assert negative.dropped == 2

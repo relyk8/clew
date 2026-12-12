@@ -30,6 +30,7 @@ from typing import Iterable
 
 from .cmplog_parse import (
     MAX_LINE_LEN,
+    MAX_NOTICES,
     MAX_RECORDS,
     CmpRecord,
     _bounded_lines,
@@ -322,6 +323,13 @@ class Trace:
     # these are reported rather than dropped, but a key on such a name cannot
     # be compared across detonations.
     rgn_ambiguous: set[tuple[int | None, int]] = field(default_factory=set)
+    # Whether a notice list hit its own bound, so its contents are a sample
+    # rather than the whole set. Comment lines are deliberately not charged to
+    # the record budget, which left them unbounded: a sample that writes them
+    # in a loop made the host allocate without limit while `truncated` stayed
+    # False. `rgn_ambiguous` needs no bound, being a set keyed on
+    # (pid, index) and so bounded by the client's own region ceiling.
+    notices_capped: bool = False
     # Which client build wrote these records, from the `build=` header field.
     #
     # A set, because a merged trace can in principle span files from different
@@ -426,10 +434,17 @@ def parse_drtrace_lines(lines: Iterable[str], max_records: int | None = None) ->
         if not stripped:
             continue
         # The comment dispatch runs BEFORE the cap check, so the cap notices
-        # always survive. They are the records that tell a consumer the counts
-        # are lower bounds, and dropping them is the wrong trade: they are few,
-        # they are never charged to the budget, and losing them turns a known
+        # survive a budget-truncated trace. They are the records that tell a
+        # consumer the counts are lower bounds, and dropping them turns a known
         # truncation into an unknown one.
+        #
+        # "They are few" was an assumption about the client, not a property of
+        # the input. `# applied` is written on EVERY matching call by design,
+        # and `# vcapped`/`# cmphits` are bounded only per thread while the
+        # sample chooses its thread count. Measured: 1.2 million notice lines
+        # charged one record and built 174 MB of objects with `truncated`
+        # still False. So the lists are bounded here too, and the bound being
+        # hit is itself reported.
         if stripped.startswith("#"):
             m = _HEADER_RE.match(stripped)
             if m:
@@ -448,12 +463,18 @@ def parse_drtrace_lines(lines: Iterable[str], max_records: int | None = None) ->
                 continue
             m = _CAPPED_RE.match(stripped)
             if m:
+                if len(trace.capped) >= MAX_NOTICES:
+                    trace.notices_capped = True
+                    continue
                 trace.capped.append(
                     CappedNotice(api=m.group(1), site=int(m.group(2), 16), after=int(m.group(3)))
                 )
                 continue
             m = _VCAPPED_RE.match(stripped)
             if m:
+                if len(trace.cmp_capped) >= MAX_NOTICES:
+                    trace.notices_capped = True
+                    continue
                 trace.cmp_capped.append(
                     CmpCapNotice(
                         pc=int(m.group(1), 16),
@@ -465,6 +486,9 @@ def parse_drtrace_lines(lines: Iterable[str], max_records: int | None = None) ->
                 continue
             m = _CMPHITS_RE.match(stripped)
             if m:
+                if len(trace.cmp_capped) >= MAX_NOTICES:
+                    trace.notices_capped = True
+                    continue
                 trace.cmp_capped.append(
                     CmpCapNotice(
                         pc=int(m.group(1), 16),
@@ -782,6 +806,7 @@ def parse_drtrace_files(paths: Iterable[Path], max_records: int | None = None) -
             merged.rgn_capped = max(merged.rgn_capped or 0, part.rgn_capped)
         merged.rgn_ambiguous |= part.rgn_ambiguous
         merged.build_ids |= part.build_ids
+        merged.notices_capped = merged.notices_capped or part.notices_capped
         merged.capped.extend(part.capped)
         merged.cmp_capped.extend(part.cmp_capped)
         merged.records_consumed += part.records_consumed
