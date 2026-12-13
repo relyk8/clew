@@ -797,6 +797,134 @@ def _fill_return_retarget(candidate: dict, top: dict, retval: int | None) -> Non
             return
 
 
+# Generic, benign seeds for a string out-parameter's clean value. A string field
+# has no single clean value the way a numeric threshold does, so recovery is
+# generate-and-test (below): the forbidden set comes from the trace, these are
+# only plausible candidates to test against it, and the first that clears every
+# observed check is kept. They are not keyed per API -- the evasion is the
+# forbidden-set test, not the seed.
+_OUTPARAM_STRING_SEEDS: tuple[str, ...] = (
+    "User",
+    "host",
+    "value",
+    "name",
+    "en-US",
+    "C:\\",
+)
+
+_STRING_OPERATORS = frozenset({"equality", "inequality", "contains"})
+
+
+def _predicate_clean(text: str, operator: str, comparand: str) -> bool:
+    """True when `text` makes this check NOT fire.
+
+    Mirrors branch_side_values' convention that a check fires when its comparison
+    holds. Equality fires on a match, so a clean value differs; inequality fires
+    on a mismatch, so a clean value equals. Containment is asymmetric, so it has
+    two forms keyed by which operand the buffer was: "contains" means the buffer
+    is the haystack (the check is `buffer contains comparand`, fired by holding
+    the substring, so a clean value omits it); "contained_by" means the buffer is
+    the needle (the check is `comparand contains buffer`, as in a blocklist
+    membership test, so a clean value is not a substring of the comparand).
+    """
+    # The schema's operators do not record case sensitivity, and most Windows
+    # string checks are case-insensitive (lstrcmpiW, StrStrIW, _wcsicmp), so a
+    # clean value must not trip the check under either reading. For the
+    # forbidding predicates (equality differs, containment absent) the
+    # case-insensitive test is the stricter one and is required; the matching
+    # predicate (inequality equals) stays exact, which also clears a
+    # case-insensitive check. A Phase-2 capture that distinguishes case-sensitive
+    # from case-insensitive operators could make this exact rather than conservative.
+    if operator == "equality":
+        return text.casefold() != comparand.casefold()
+    if operator == "inequality":
+        return text == comparand
+    if operator == "contains":
+        return comparand.casefold() not in text.casefold()
+    if operator == "contained_by":
+        return text.casefold() not in comparand.casefold()
+    return False
+
+
+def _forbidden_predicates(comparisons: list[dict], observed: str) -> list[tuple[str, str]] | None:
+    """The string checks the buffer value was put through, as (operator, comparand).
+
+    A comparison counts only when the observed buffer value is one of its
+    operands, the same "demonstrably involved" guard the return path uses; the
+    comparand is the other operand. Returns None when an involving comparison
+    uses an operator the string recovery cannot model, so the caller declines
+    rather than emit a value that might still trip that check.
+    """
+    predicates: list[tuple[str, str]] = []
+    for comparison in comparisons:
+        a = comparison.get("cmp_operand_a")
+        b = comparison.get("cmp_operand_b")
+        if observed == a:
+            comparand, buffer_is_haystack = b, True
+        elif observed == b:
+            comparand, buffer_is_haystack = a, False
+        else:
+            continue
+        operator = comparison.get("comparison_operator")
+        # An involving comparison we cannot turn into a usable predicate (an
+        # unmodellable operator, or an operand that is not a concrete string)
+        # voids the whole candidate: declining is safe, where skipping it would
+        # risk emitting a value that still trips that check.
+        if operator not in _STRING_OPERATORS or not isinstance(comparand, str):
+            return None
+        # Containment is asymmetric. When the buffer was the needle (operand b of
+        # `a contains b`), the check is `comparand contains buffer`, so the clean
+        # test is "buffer is not a substring of the comparand", a distinct form.
+        if operator == "contains" and not buffer_is_haystack:
+            operator = "contained_by"
+        predicates.append((operator, comparand))
+    return predicates
+
+
+def _passing_string(predicates: list[tuple[str, str]]) -> str | None:
+    """A string that clears every predicate, or None when none is found.
+
+    An inequality check forces its exact comparand, so when one is present that
+    is the only candidate worth trying, and two different ones contradict.
+    Otherwise the checks only forbid values and a generic seed that avoids them
+    all wins.
+    """
+    required = {comparand for operator, comparand in predicates if operator == "inequality"}
+    if len(required) > 1:
+        return None
+    candidates = list(required) if required else list(_OUTPARAM_STRING_SEEDS)
+    for candidate in candidates:
+        if all(_predicate_clean(candidate, op, comparand) for op, comparand in predicates):
+            return candidate
+    return None
+
+
+def _fill_outparam_retarget(candidate: dict, comparisons: list[dict]) -> None:
+    """Set retarget_to on a string out-parameter candidate by generate-and-test.
+
+    Unlike a numeric return, a string field has no single clean value a formula
+    yields, so the clean value is whatever the sample's own checks do not reject.
+    For each string the buffer was observed to hold that a check fired on,
+    `_passing_string` searches for a value clearing every observed check and
+    fills it as the retarget target. A value the checks already pass needed no
+    retarget and is left alone, as is a value whose checks cannot be modelled or
+    admit no clean value. Each observed value is judged on its own involving
+    checks, so one unmodellable check does not block a sibling value's retarget.
+    """
+    for entry in candidate.get("candidate_values", []):
+        value = entry.get("value")
+        if not isinstance(value, str) or entry.get("retarget_to") is not None:
+            continue
+        predicates = _forbidden_predicates(comparisons, value)
+        if not predicates:
+            continue
+        if all(_predicate_clean(value, op, comparand) for op, comparand in predicates):
+            continue
+        clean = _passing_string(predicates)
+        if clean is not None:
+            entry["retarget_to"] = clean
+
+
 def merge_temporal_comparisons(
     record: dict,
     trace,
@@ -932,6 +1060,8 @@ def merge_temporal_comparisons(
 
         if candidate.get("parameter_index") == -1:
             _fill_return_retarget(candidate, top, call.retval)
+        elif isinstance(candidate.get("parameter_index"), int) and candidate["parameter_index"] >= 0:
+            _fill_outparam_retarget(candidate, comparisons)
 
     logger.info(
         "correlate: temporal join bound %d comparisons to a traced API return, "
