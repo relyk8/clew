@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from clew.channels.cape.correlate import IMAGE_BASE, correlate_record
+from clew.channels.cape.correlate import IMAGE_BASE, correlate_record, correlate_trace
 from clew.channels.cape.cmplog_parse import parse_cmplog_files
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -1149,3 +1149,155 @@ def test_hit_count_reaches_the_record():
 
     (entry,) = record["candidates"][0]["comparison_candidates"]
     assert entry["hit_count"] == 3
+
+
+# -- string out-parameter recovery from captured string comparisons (SCMP) ----
+
+
+def _scmp_record():
+    return {
+        "candidates": [
+            {
+                "call_site_va": "0x00401000",
+                "parameter_index": 0,
+                "api_name": "GetComputerNameA",
+                "evidence": {},
+                "candidate_values": [
+                    {"value": "SANDBOX", "represents": "unknown", "retarget_to": None}
+                ],
+            }
+        ]
+    }
+
+
+def _scmp_trace(string_comparisons):
+    from clew.channels.cape.drtrace_parse import ModuleRecord, Trace
+
+    return Trace(
+        modules=[ModuleRecord(seq=1, base=0x400000, end=0x49A000, name="s.exe")],
+        string_comparisons=list(string_comparisons),
+    )
+
+
+def test_string_outparam_recovers_clean_value_from_a_captured_equality_check():
+    from clew.channels.cape.drtrace_parse import StringComparison
+
+    record = _scmp_record()
+    trace = _scmp_trace([
+        StringComparison(seq=20, tid=1, site=0x402000, operator="equality",
+                         operand_a="SANDBOX", operand_b="SANDBOX"),
+    ])
+    correlate_trace(record, trace)
+    (value,) = record["candidates"][0]["candidate_values"]
+    assert value["retarget_to"] is not None
+    assert value["retarget_to"].casefold() != "sandbox"
+
+
+def test_string_outparam_untouched_without_an_involving_comparison():
+    from clew.channels.cape.drtrace_parse import StringComparison
+
+    record = _scmp_record()
+    # A comparison that does not involve the observed buffer value leaves it alone.
+    trace = _scmp_trace([
+        StringComparison(seq=20, tid=1, site=0x402000, operator="equality",
+                         operand_a="SOMETHING-ELSE", operand_b="VBOX"),
+    ])
+    correlate_trace(record, trace)
+    (value,) = record["candidates"][0]["candidate_values"]
+    assert value["retarget_to"] is None
+
+
+def test_numeric_outparam_value_not_touched_by_string_recovery():
+    from clew.channels.cape.drtrace_parse import StringComparison
+
+    record = _scmp_record()
+    record["candidates"][0]["candidate_values"][0]["value"] = 4096  # numeric, not a str
+    trace = _scmp_trace([
+        StringComparison(seq=20, tid=1, site=0x402000, operator="equality",
+                         operand_a="SANDBOX", operand_b="SANDBOX"),
+    ])
+    correlate_trace(record, trace)
+    (value,) = record["candidates"][0]["candidate_values"]
+    assert value["retarget_to"] is None
+
+
+# -- numeric out-parameter recovery from captured bytes + a field comparison --
+
+
+def test_numeric_outparam_recovers_offset_width_and_clean_value():
+    from clew.channels.cape.cmplog_parse import CmpRecord, Operand
+    from clew.channels.cape.drtrace_parse import ApiCall, ModuleRecord, Trace
+
+    buf = 0x0019FB00
+    # A return candidate at the call's static site, so match_call_site binds the
+    # runtime call to this call_site_va (0xBF1005 in the module below -> 0x401005,
+    # within one call instruction of 0x401000).
+    record = {
+        "candidates": [
+            {
+                "call_site_va": "0x00401000",
+                "function_va": "0x00400f00",
+                "api_name": "GlobalMemoryStatusEx",
+                "api_resolution": "import",
+                "parameter_index": -1,
+                "comparison_operator": "unknown",
+                "candidate_values": [
+                    {"value": None, "represents": "unknown", "retarget_to": None}
+                ],
+                "evidence": {"channels": [], "cmp_operand_a": None, "cmp_operand_b": None},
+            }
+        ]
+    }
+    call = ApiCall(
+        seq=10, tid=1, api="GlobalMemoryStatusEx", site=0xBF1005,
+        args={0: buf}, return_seq=11, retval=1, out_bytes={0: bytes(32)},
+    )
+    # cmp [buf+8]/8 = 0x30 (the field) against 0x50 (threshold), fires on `< 0x50`.
+    comparison = CmpRecord(
+        tid=1, pc=0x401100, opcode="cmp", jcc="jl",
+        operands=[Operand("mem", value=0x30, addr=buf + 8, size=8),
+                  Operand("imm", value=0x50)],
+    )
+    trace = Trace(
+        modules=[ModuleRecord(seq=1, base=0xBF0000, end=0xC50000, name="s.exe")],
+        calls=[call], comparisons=[comparison],
+    )
+    correlate_trace(record, trace)
+
+    numeric = [c for c in record["candidates"] if c.get("parameter_index") == 0]
+    assert len(numeric) == 1
+    cand = numeric[0]
+    assert cand["out_param_offset"] == 8   # buf+8 - buf
+    assert cand["out_param_width"] == 8    # the operand size the client emitted
+    (value,) = cand["candidate_values"]
+    assert value["value"] == 0x30
+    # Clean value does NOT fire `< 0x50`, i.e. it is the threshold 0x50.
+    assert value["retarget_to"] == 0x50
+
+
+def test_numeric_outparam_field_outside_captured_window_is_not_recovered():
+    from clew.channels.cape.cmplog_parse import CmpRecord, Operand
+    from clew.channels.cape.drtrace_parse import ApiCall, ModuleRecord, Trace
+
+    buf = 0x0019FB00
+    record = {
+        "candidates": [
+            {
+                "call_site_va": "0x00401000", "function_va": "0x00400f00",
+                "api_name": "GlobalMemoryStatusEx", "api_resolution": "import",
+                "parameter_index": -1, "comparison_operator": "unknown",
+                "candidate_values": [{"value": None, "represents": "unknown", "retarget_to": None}],
+                "evidence": {"channels": [], "cmp_operand_a": None, "cmp_operand_b": None},
+            }
+        ]
+    }
+    call = ApiCall(seq=10, tid=1, api="GlobalMemoryStatusEx", site=0xBF1005,
+                   args={0: buf}, return_seq=11, retval=1, out_bytes={0: bytes(16)})
+    # A field at offset 40, past the 16-byte captured window: not recovered.
+    comparison = CmpRecord(tid=1, pc=0x401100, opcode="cmp", jcc="jl",
+                           operands=[Operand("mem", value=0x30, addr=buf + 40, size=8),
+                                     Operand("imm", value=0x50)])
+    trace = Trace(modules=[ModuleRecord(seq=1, base=0xBF0000, end=0xC50000, name="s.exe")],
+                  calls=[call], comparisons=[comparison])
+    correlate_trace(record, trace)
+    assert [c for c in record["candidates"] if c.get("parameter_index") == 0] == []

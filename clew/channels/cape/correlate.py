@@ -668,6 +668,11 @@ def correlate_trace(
     # Last, so it can upgrade the proximity pass's guesses in place and attach to
     # the return-value candidates merge_observed_calls has just created.
     merge_temporal_comparisons(record, trace, module_base=base, image_base=image_base)
+    # After the temporal join, so every out-parameter candidate and its observed
+    # values are complete: recover clean string out-parameters from the captured
+    # string comparisons, and numeric fields from the captured buffer bytes.
+    _recover_string_outparams(record, trace)
+    _recover_numeric_outparams(record, trace, module_base=base, image_base=image_base)
     return record
 
 
@@ -923,6 +928,96 @@ def _fill_outparam_retarget(candidate: dict, comparisons: list[dict]) -> None:
         clean = _passing_string(predicates)
         if clean is not None:
             entry["retarget_to"] = clean
+
+
+def _recover_string_outparams(record: dict, trace) -> None:
+    """Recover clean string out-parameter values from the captured string
+    comparisons (the client's SCMP records).
+
+    These bind by observed VALUE, not call site: `_forbidden_predicates` keeps
+    only the comparisons whose operand is the buffer a candidate was seen to
+    hold, so this is a post-pass over every out-parameter candidate with the
+    whole set of string comparisons. It runs after the temporal join so the
+    candidates and their observed values are complete, which is the "post-pass
+    over complete comparison_candidates" the integration needs. Scalar numeric
+    out-parameters are untouched, since their observed values are not strings
+    and `_fill_outparam_retarget` skips a non-string value.
+    """
+    comparisons = getattr(trace, "string_comparisons", None)
+    if not comparisons:
+        return
+    as_dicts = [
+        {
+            "cmp_operand_a": c.operand_a,
+            "cmp_operand_b": c.operand_b,
+            "comparison_operator": c.operator,
+        }
+        for c in comparisons
+    ]
+    for candidate in record.get("candidates", []):
+        param_index = candidate.get("parameter_index")
+        if isinstance(param_index, int) and param_index >= 0:
+            _fill_outparam_retarget(candidate, as_dicts)
+
+
+def _recover_numeric_outparams(
+    record: dict,
+    trace,
+    *,
+    module_base: int | None,
+    image_base: int,
+) -> None:
+    """Recover numeric out-parameter fields from the captured buffer bytes.
+
+    A scalar comparison with a memory operand whose address falls inside an
+    out-parameter buffer the client captured (`out_bytes`) locates a field the
+    sample checked: the offset is `cmp_addr - buffer_pointer`, the width is the
+    operand size the client now emits (`mem[addr]/N=...`), and the clean value
+    comes from the threshold the same way a return value does. These bind by
+    ADDRESS, not call site, because the check runs at a different pc than the
+    call that filled the buffer. Only a field wholly within the captured window
+    is recovered, so the bounded capture bounds what is recoverable.
+    """
+    candidates = record.setdefault("candidates", [])
+    if not trace.comparisons or not any(c.out_bytes for c in trace.calls):
+        return
+    csvas = {int(c["call_site_va"], 16) for c in candidates}
+    by_key = {
+        (int(c["call_site_va"], 16), c.get("parameter_index")): c for c in candidates
+    }
+    for comparison in trace.comparisons:
+        mem = next(
+            (
+                o
+                for o in comparison.operands
+                if o.kind == "mem"
+                and o.addr is not None
+                and o.value is not None
+                and isinstance(o.size, int)
+                and 1 <= o.size <= 8
+            ),
+            None,
+        )
+        if mem is None:
+            continue
+        for call in trace.calls:
+            for arg_idx, buf in call.out_bytes.items():
+                ptr = call.args.get(arg_idx)
+                if ptr is None or not (ptr <= mem.addr and mem.addr + mem.size <= ptr + len(buf)):
+                    continue
+                csva = match_call_site(rebase(call.site, module_base, image_base), csvas)
+                if csva is None:
+                    continue
+                key = (csva, arg_idx)
+                candidate = by_key.get(key)
+                if candidate is None:
+                    candidate = _new_candidate(csva, call.api, arg_idx, mem.value, None)
+                    candidate["out_param_offset"] = mem.addr - ptr
+                    candidate["out_param_width"] = mem.size
+                    candidates.append(candidate)
+                    by_key[key] = candidate
+                entry = _comparison_entry(comparison, 0.9, "numeric-outparam")
+                _fill_return_retarget(candidate, entry, mem.value)
 
 
 def merge_temporal_comparisons(
