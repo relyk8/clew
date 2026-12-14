@@ -1153,3 +1153,61 @@ def test_the_region_ambiguity_set_is_bounded_too():
     trace = parse_drtrace_lines(["# drtrace v3 pid=740 tid=9", "# rgnambig rgn=0"])
     assert trace.rgn_ambiguous == {(740, 0)}
     assert trace.notices_capped is False
+
+
+# -- out-parameter numeric byte capture (obN=) and string comparisons (SCMP) --
+
+
+def test_numeric_out_param_bytes_parse_into_out_bytes():
+    mod = f"M seq=1 base=0x00400000 end=0x0049a000 name={_hex('s.exe')}"
+    lines = [
+        mod,
+        "C seq=10 T1 api=GlobalMemoryStatusEx site=0x00401000 a0=0x0019fb00",
+        # 0x4000 (16384) little-endian in an 8-byte field, raw bytes, no A|W: kind
+        "R seq=11 T1 api=GlobalMemoryStatusEx site=0x00401000 rv=0x1 ob0=0040000000000000",
+    ]
+    trace = parse_drtrace_lines(lines)
+    assert len(trace.calls) == 1
+    call = trace.calls[0]
+    assert call.out_bytes == {0: bytes.fromhex("0040000000000000")}
+    assert call.out_strings == {}  # it is not text, so no oN= record
+
+
+def test_text_out_param_stays_a_string_not_bytes():
+    mod = f"M seq=1 base=0x00400000 end=0x0049a000 name={_hex('s.exe')}"
+    lines = [
+        mod,
+        "C seq=10 T1 api=GetComputerNameA site=0x00401000 a0=0x0019fc00",
+        f"R seq=11 T1 api=GetComputerNameA site=0x00401000 rv=0x1 o0=A:{_hex('DESKTOP-7F2K9')}",
+    ]
+    call = parse_drtrace_lines(lines).calls[0]
+    assert call.out_strings == {0: "DESKTOP-7F2K9"}
+    assert call.out_bytes == {}  # the oN= string form is not read as bytes
+
+
+def test_scmp_equality_and_contains_parse_with_orientation():
+    lines = [
+        f"SCMP seq=20 T1 pc=0x00402000 op=equality enc=a a={_hex('SANDBOX')} b={_hex('REAL')}",
+        f"SCMP seq=21 T1 pc=0x00402100 op=contains enc=w "
+        f"a={_hex('DESKTOP-ABC', True)} b={_hex('VBOX', True)}",
+    ]
+    cmps = parse_drtrace_lines(lines).string_comparisons
+    assert len(cmps) == 2
+    eq, contains = cmps
+    assert (eq.operator, eq.operand_a, eq.operand_b, eq.site) == (
+        "equality", "SANDBOX", "REAL", 0x00402000,
+    )
+    # contains is asymmetric: operand_a is the haystack, operand_b the needle.
+    assert (contains.operator, contains.operand_a, contains.operand_b) == (
+        "contains", "DESKTOP-ABC", "VBOX",
+    )
+
+
+def test_scmp_empty_operand_and_malformed_are_handled():
+    lines = [
+        f"SCMP seq=20 T1 pc=0x00402000 op=equality enc=a a={_hex('X')} b=",  # empty needle
+        "SCMP seq=21 T1 pc=0x00402100 op=equality enc=a a=zz b=41",          # bad hex -> dropped
+    ]
+    cmps = parse_drtrace_lines(lines).string_comparisons
+    assert len(cmps) == 1
+    assert (cmps[0].operand_a, cmps[0].operand_b) == ("X", "")

@@ -65,7 +65,9 @@ _JCC_RE = re.compile(r"\bjcc=(\w{1,16})\b")
 
 _REG_RE = re.compile(r"^reg:(\w+)=(0x[0-9a-fA-F]+)$")
 _IMM_RE = re.compile(r"^imm=(0x[0-9a-fA-F]+)$")
-_MEM_RE = re.compile(r"^mem\[(0x[0-9a-fA-F]+)\]=(0x[0-9a-fA-F]+|<unreadable>)$")
+_MEM_RE = re.compile(
+    r"^mem\[(0x[0-9a-fA-F]+)\](?:/(\d+))?=(0x[0-9a-fA-F]+|<unreadable>)$"
+)
 
 
 @dataclass(frozen=True)
@@ -81,6 +83,10 @@ class Operand:
     value: int | None = None
     reg: str | None = None
     addr: int | None = None
+    # Byte width of a mem operand (`mem[addr]/N=...`), the field size the client
+    # measured. None for an older record without the `/N` field, or a non-mem
+    # operand. It is the width a numeric out-parameter write must use.
+    size: int | None = None
 
 
 @dataclass(frozen=True)
@@ -118,9 +124,10 @@ def _parse_operand(token: str) -> Operand | None:
     m = _MEM_RE.match(token)
     if m:
         addr = int(m.group(1), 16)
-        raw = m.group(2)
+        size = int(m.group(2)) if m.group(2) is not None else None
+        raw = m.group(3)
         value = None if raw == "<unreadable>" else int(raw, 16)
-        return Operand(kind="mem", value=value, addr=addr)
+        return Operand(kind="mem", value=value, addr=addr, size=size)
     if token == "other":
         return Operand(kind="other")
     return None

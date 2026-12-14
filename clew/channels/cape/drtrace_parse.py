@@ -127,6 +127,16 @@ _CMPHITS_RE = re.compile(
 _ARG_RE = re.compile(r"\ba(\d+)=(0x[0-9a-fA-F]+)")
 # s<i>=A:<hex> (argument at call time) / o<i>=A:<hex> (re-read after return).
 _STR_RE = re.compile(r"\b([so])(\d+)=([AW]):([0-9a-fA-F]*)")
+# `obN=<hex>`: a non-text out-parameter buffer's raw bytes, distinct from the
+# `oN=A:<hex>` string form (no `A|W:` kind prefix). Bounded like the strings.
+_OBYTES_RE = re.compile(r"\bob(\d+)=([0-9a-fA-F]*)")
+# A captured string comparison (client SCMP record). `op` is the predicate,
+# `enc` the operand encoding (a = ANSI, w = UTF-16), and a/b the operand bytes
+# as hex. For a `contains` predicate a is the haystack and b the needle.
+_SCMP_RE = re.compile(
+    r"^SCMP\s+seq=(\d+)\s+T(\d+)\s+pc=(0x[0-9a-fA-F]+)\s+op=(equality|contains)"
+    r"\s+enc=([aw])\s+a=([0-9a-fA-F]*)\s+b=([0-9a-fA-F]*)\s*$"
+)
 
 
 def decode_hex_string(kind: str, hexdigits: str) -> str | None:
@@ -195,6 +205,10 @@ class ApiCall:
     return_seq: int | None = None
     retval: int | None = None
     out_strings: dict[int, str] = field(default_factory=dict)
+    # Raw bytes of a non-text out-parameter buffer, by argument index (`obN=`),
+    # a bounded window the client dumps so a numeric field a check compares can
+    # be located by offset and sized. Empty for a v1 log or a text out-param.
+    out_bytes: dict[int, bytes] = field(default_factory=dict)
     pid: int | None = None
     # The client's own region answer for this call site: (index, offset), or
     # None when the site was in a module or in no tracked region. Resolving
@@ -308,6 +322,25 @@ class CappedNotice:
     after: int
 
 
+@dataclass(frozen=True)
+class StringComparison:
+    """One captured string comparison (client SCMP record).
+
+    The sample ran a library string check (strcmp/StrStrIW/...) on two operands.
+    `operator` is `equality` (strcmp family) or `contains` (strstr family), and
+    for `contains` `operand_a` is the haystack and `operand_b` the needle. `site`
+    is the call site, used to bind the comparison to the out-parameter candidate
+    recovered there.
+    """
+
+    seq: int
+    tid: int
+    site: int
+    operator: str
+    operand_a: str
+    operand_b: str
+
+
 @dataclass
 class Trace:
     """Everything one drtrace run produced."""
@@ -315,6 +348,9 @@ class Trace:
     modules: list[ModuleRecord] = field(default_factory=list)
     calls: list[ApiCall] = field(default_factory=list)
     comparisons: list[CmpRecord] = field(default_factory=list)
+    # Captured string comparisons (client SCMP records), bound to out-parameter
+    # candidates by call site in correlate_trace and consumed by string recovery.
+    string_comparisons: list[StringComparison] = field(default_factory=list)
     # Distinct basic blocks the sample executed (client v2). Empty for a v1 log.
     blocks: list[BlockRecord] = field(default_factory=list)
     regions: list[RegionRecord] = field(default_factory=list)
@@ -417,6 +453,15 @@ def _parse_strings(tail: str) -> tuple[dict[int, str], dict[int, str]]:
             continue
         (at_call if tag == "s" else at_return)[int(idx)] = text
     return at_call, at_return
+
+
+def _parse_out_bytes(tail: str) -> dict[int, bytes]:
+    """The `ob<i>=<hex>` raw out-parameter buffers in a record tail, by index."""
+    out: dict[int, bytes] = {}
+    for idx, hexdigits in _OBYTES_RE.findall(tail):
+        if hexdigits and len(hexdigits) % 2 == 0 and len(hexdigits) <= MAX_HEX_CHARS:
+            out[int(idx)] = bytes.fromhex(hexdigits)
+    return out
 
 
 def parse_drtrace_lines(
@@ -661,6 +706,7 @@ def parse_drtrace_lines(
             if m:
                 tid, api, site = int(m.group(2)), m.group(3), int(m.group(4), 16)
                 _, at_return = _parse_strings(m.group(6))
+                out_bytes = _parse_out_bytes(m.group(6))
                 stack = pending.get(tid, [])
                 entry = None
                 # Match the innermost in-flight call for this (api, site).
@@ -680,6 +726,7 @@ def parse_drtrace_lines(
                             return_seq=int(m.group(1)),
                             retval=int(m.group(5), 16),
                             out_strings=at_return,
+                            out_bytes=out_bytes,
                             region_tag=entry.get("region_tag"),
                         )
                     )
@@ -722,6 +769,25 @@ def parse_drtrace_lines(
                 total += 1
             else:
                 trace.dropped += 1
+            continue
+
+        if head == "S":
+            m = _SCMP_RE.match(stripped)
+            if m:
+                enc = "A" if m.group(5) == "a" else "W"
+                a = "" if not m.group(6) else decode_hex_string(enc, m.group(6))
+                b = "" if not m.group(7) else decode_hex_string(enc, m.group(7))
+                if a is not None and b is not None:
+                    trace.string_comparisons.append(
+                        StringComparison(
+                            seq=int(m.group(1)),
+                            tid=int(m.group(2)),
+                            site=int(m.group(3), 16),
+                            operator=m.group(4),
+                            operand_a=a,
+                            operand_b=b,
+                        )
+                    )
             continue
 
         record = parse_comparison_line(stripped)
