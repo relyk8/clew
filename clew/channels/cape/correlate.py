@@ -960,6 +960,40 @@ def _recover_string_outparams(record: dict, trace) -> None:
             _fill_outparam_retarget(candidate, as_dicts)
 
 
+# Win32 argument counts, for bounding a numeric out-parameter candidate to the
+# API's real arguments. The client captures a fixed `-nargs` (8) argument
+# slots per call regardless of a function's real arity, so a memory comparison
+# landing in an over-captured stack slot past the real arguments gets mis-keyed
+# as an out-parameter field -- e.g. CreateMutexW (3 args) "slot 7", or socket/
+# send/recv/connect slots that are plain stack garbage. A slot at or beyond the
+# argument count is not a real parameter, so no out-param candidate is proposed
+# for it. An API absent here is not bounded (kept as before); the map covers the
+# out-parameter-producing and environment/winsock set observed on real traces and
+# can be extended to the full wrapped set. Counts are Win32 prototype arg counts.
+_OUTPARAM_ARITY: dict[str, int] = {
+    "DeviceIoControl": 8, "CreateMutexW": 3, "CreateMutexA": 3,
+    "GetComputerNameW": 2, "GetComputerNameA": 2, "GetComputerNameExW": 3,
+    "GetComputerNameExA": 3, "RegOpenKeyExW": 5, "RegOpenKeyExA": 5,
+    "RegQueryValueExW": 6, "RegQueryValueExA": 6, "RegEnumKeyExW": 8, "RegEnumValueW": 8,
+    "GetFileAttributesW": 1, "GetFileAttributesA": 1, "GetFileAttributesExW": 3,
+    "GetFileAttributesExA": 3, "GetVolumeInformationW": 8, "GetVolumeInformationA": 8,
+    "GetSystemFirmwareTable": 4, "GlobalMemoryStatusEx": 1,
+    "Process32FirstW": 2, "Process32NextW": 2, "Process32First": 2, "Process32Next": 2,
+    "GetUserNameW": 2, "GetUserNameA": 2, "GetModuleFileNameW": 3, "GetModuleFileNameA": 3,
+    "GetDiskFreeSpaceExW": 4, "GetDiskFreeSpaceExA": 4, "GetAdaptersInfo": 2,
+    "GetAdaptersAddresses": 5, "FindFirstFileW": 2, "FindFirstFileA": 2,
+    "FindNextFileW": 2, "FindNextFileA": 2, "GetNativeSystemInfo": 1, "GetSystemInfo": 1,
+    "GetCursorPos": 1, "NtQueryInformationProcess": 5, "NtQueryDirectoryObject": 7,
+    "NtQuerySystemInformation": 4, "SetupDiGetDeviceRegistryPropertyW": 7,
+    "SetupDiGetDeviceRegistryPropertyA": 7, "CheckRemoteDebuggerPresent": 2,
+    "EnumDisplayDevicesW": 4, "EnumDisplayDevicesA": 4, "QueryPerformanceCounter": 1,
+    "connect": 3, "send": 4, "recv": 4, "socket": 3, "WSAStartup": 2, "getaddrinfo": 4,
+    "gethostbyname": 1, "bind": 3, "listen": 2, "accept": 3, "sendto": 6, "recvfrom": 6,
+    "closesocket": 1, "ioctlsocket": 3, "select": 5, "setsockopt": 5, "getsockopt": 5,
+    "WSASocketW": 6,
+}
+
+
 def _recover_numeric_outparams(
     record: dict,
     trace,
@@ -1002,6 +1036,11 @@ def _recover_numeric_outparams(
             continue
         for call in trace.calls:
             for arg_idx, buf in call.out_bytes.items():
+                arity = _OUTPARAM_ARITY.get(call.api)
+                if arity is not None and arg_idx >= arity:
+                    # A slot at/beyond the API's real arg count is stack
+                    # garbage the client over-captured (-nargs=8), not an out-param.
+                    continue
                 ptr = call.args.get(arg_idx)
                 if ptr is None or not (ptr <= mem.addr and mem.addr + mem.size <= ptr + len(buf)):
                     continue

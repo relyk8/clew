@@ -1301,3 +1301,30 @@ def test_numeric_outparam_field_outside_captured_window_is_not_recovered():
                   calls=[call], comparisons=[comparison])
     correlate_trace(record, trace)
     assert [c for c in record["candidates"] if c.get("parameter_index") == 0] == []
+
+
+def test_numeric_outparam_arity_bound_drops_slots_past_real_args():
+    # The client captures a fixed 8 arg slots regardless of a function's real
+    # arity, so a comparison landing in an over-captured stack slot gets mis-keyed
+    # as an out-param. CreateMutexW has 3 args; a candidate at slot 7 must be
+    # dropped (while a within-arity slot, covered by the test above, is kept).
+    from clew.channels.cape.cmplog_parse import CmpRecord, Operand
+    from clew.channels.cape.drtrace_parse import ApiCall, ModuleRecord, Trace
+
+    buf = 0x0019FB00
+    record = {"candidates": [{
+        "call_site_va": "0x00401000", "function_va": "0x00400f00",
+        "api_name": "CreateMutexW", "api_resolution": "import", "parameter_index": -1,
+        "comparison_operator": "unknown",
+        "candidate_values": [{"value": None, "represents": "unknown", "retarget_to": None}],
+        "evidence": {"channels": [], "cmp_operand_a": None, "cmp_operand_b": None},
+    }]}
+    call = ApiCall(seq=10, tid=1, api="CreateMutexW", site=0xBF1005,
+                   args={7: buf}, return_seq=11, retval=1, out_bytes={7: bytes(32)})
+    comparison = CmpRecord(tid=1, pc=0x401100, opcode="cmp", jcc="jl",
+                           operands=[Operand("mem", value=0x30, addr=buf + 8, size=8),
+                                     Operand("imm", value=0x50)])
+    trace = Trace(modules=[ModuleRecord(seq=1, base=0xBF0000, end=0xC50000, name="s.exe")],
+                  calls=[call], comparisons=[comparison])
+    correlate_trace(record, trace)
+    assert [c for c in record["candidates"] if c.get("parameter_index") == 7] == []
