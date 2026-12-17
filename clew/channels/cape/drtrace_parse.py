@@ -909,6 +909,7 @@ def parse_drtrace_files(paths: Iterable[Path], max_records: int | None = None) -
         merged.modules.extend(part.modules)
         merged.calls.extend(part.calls)
         merged.comparisons.extend(part.comparisons)
+        merged.string_comparisons.extend(part.string_comparisons)
         merged.blocks.extend(part.blocks)
         merged.regions.extend(part.regions)
         if part.rgn_capped is not None:

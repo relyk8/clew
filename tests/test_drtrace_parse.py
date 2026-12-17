@@ -1211,3 +1211,23 @@ def test_scmp_empty_operand_and_malformed_are_handled():
     cmps = parse_drtrace_lines(lines).string_comparisons
     assert len(cmps) == 1
     assert (cmps[0].operand_a, cmps[0].operand_b) == ("X", "")
+
+
+def test_files_merge_string_comparisons(tmp_path):
+    """SCMP records must survive the multi-file merge, not only
+    parse_drtrace_lines. parse_drtrace_files once dropped them: the merge
+    extended calls/comparisons/blocks but not string_comparisons, so the string
+    out-parameter path was silently empty on every real (multi-thread) trace."""
+    (tmp_path / "drtrace.1.modules.log").write_text(
+        f"M seq=1 base=0x400000 end=0x410000 name={_hex('s.exe')}\n"
+    )
+    (tmp_path / "drtrace.1.100.log").write_text(
+        f"SCMP seq=20 T100 pc=0x401000 op=equality enc=a a={_hex('SANDBOX')} b={_hex('REAL')}\n"
+    )
+    (tmp_path / "drtrace.1.200.log").write_text(
+        "SCMP seq=21 T200 pc=0x402000 op=contains enc=w "
+        f"a={_hex('DESKTOP-ABC', True)} b={_hex('VBOX', True)}\n"
+    )
+    trace = parse_drtrace_files(sorted(tmp_path.glob("drtrace.*.log")))
+    assert len(trace.string_comparisons) == 2
+    assert {s.operator for s in trace.string_comparisons} == {"equality", "contains"}
