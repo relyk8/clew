@@ -29,6 +29,7 @@ confidence number hides the difference.
 
 from __future__ import annotations
 
+import bisect
 import logging
 
 from clew.branch_values import branch_side_values, constant_operand
@@ -304,13 +305,26 @@ def correlate_record(
     csvas = [int(c["call_site_va"], 16) for c in record["candidates"]]
     _warn_if_unrebased(cmp_records, rebased, csvas, module_base)
 
+    # Sort once by rebased PC so each candidate's window is a bisected slice, not
+    # a full scan. The window select below is a range query (PCs in the band
+    # after the call site), so a linear scan per candidate is O(candidates x
+    # comparisons): ~1.8e9 on a big numeric trace (2.8k calls x 632k comparisons),
+    # which is minutes per node. Sorting plus bisect makes it O((R + C) log R).
+    rebased.sort(key=lambda pr: pr[0])
+    rpcs = [pr[0] for pr in rebased]
+
     for candidate in record["candidates"]:
         csva = int(candidate["call_site_va"], 16)
         is_retval = candidate.get("parameter_index") == -1
 
         # Window select. Narrow for all, wide only for return-value candidates.
+        # Only the slice with csva <= rpc <= csva + span can hit, so bisect to it
+        # and classify narrow vs wide within.
+        span = WIDE if is_retval else NARROW
+        lo = bisect.bisect_left(rpcs, csva)
+        hi = bisect.bisect_right(rpcs, csva + span)
         hits = []
-        for rpc, r in rebased:
+        for rpc, r in rebased[lo:hi]:
             dist = rpc - csva
             if 0 <= dist <= NARROW:
                 hits.append((rpc, r, False))
@@ -1044,6 +1058,28 @@ def _recover_numeric_outparams(
     by_key = {
         (int(c["call_site_va"], 16), c.get("parameter_index")): c for c in candidates
     }
+    # Index the captured out-parameter buffers by address page ONCE, so each
+    # comparison tests only the buffers near its memory operand instead of
+    # scanning every call. The old nested scan was O(comparisons x calls)
+    # (~1.2e9 on a big numeric trace, 76% of correlation time). A buffer is
+    # registered in each page it spans; the arity/ptr filtering and the
+    # containment test are unchanged, and buffers keep call-then-arg order within
+    # a page, so the binding order is identical to the old scan.
+    _PAGE = 12
+    buckets: dict[int, list] = {}
+    for call in trace.calls:
+        for arg_idx, buf in call.out_bytes.items():
+            arity = _OUTPARAM_ARITY.get(call.api)
+            if arity is not None and arg_idx >= arity:
+                # A slot at/beyond the API's real arg count is stack garbage the
+                # client over-captured (-nargs=8), not an out-param.
+                continue
+            ptr = call.args.get(arg_idx)
+            if ptr is None:
+                continue
+            end = ptr + len(buf)
+            for page in range(ptr >> _PAGE, (end >> _PAGE) + 1):
+                buckets.setdefault(page, []).append((ptr, end, call, arg_idx, buf))
     for comparison in trace.comparisons:
         mem = next(
             (
@@ -1059,29 +1095,22 @@ def _recover_numeric_outparams(
         )
         if mem is None:
             continue
-        for call in trace.calls:
-            for arg_idx, buf in call.out_bytes.items():
-                arity = _OUTPARAM_ARITY.get(call.api)
-                if arity is not None and arg_idx >= arity:
-                    # A slot at/beyond the API's real arg count is stack
-                    # garbage the client over-captured (-nargs=8), not an out-param.
-                    continue
-                ptr = call.args.get(arg_idx)
-                if ptr is None or not (ptr <= mem.addr and mem.addr + mem.size <= ptr + len(buf)):
-                    continue
-                csva = match_call_site(rebase(call.site, module_base, image_base), csvas)
-                if csva is None:
-                    continue
-                key = (csva, arg_idx)
-                candidate = by_key.get(key)
-                if candidate is None:
-                    candidate = _new_candidate(csva, call.api, arg_idx, mem.value, None)
-                    candidate["out_param_offset"] = mem.addr - ptr
-                    candidate["out_param_width"] = mem.size
-                    candidates.append(candidate)
-                    by_key[key] = candidate
-                entry = _comparison_entry(comparison, 0.9, "numeric-outparam")
-                _fill_return_retarget(candidate, entry, mem.value)
+        for ptr, end, call, arg_idx, buf in buckets.get(mem.addr >> _PAGE, ()):
+            if not (ptr <= mem.addr and mem.addr + mem.size <= end):
+                continue
+            csva = match_call_site(rebase(call.site, module_base, image_base), csvas)
+            if csva is None:
+                continue
+            key = (csva, arg_idx)
+            candidate = by_key.get(key)
+            if candidate is None:
+                candidate = _new_candidate(csva, call.api, arg_idx, mem.value, None)
+                candidate["out_param_offset"] = mem.addr - ptr
+                candidate["out_param_width"] = mem.size
+                candidates.append(candidate)
+                by_key[key] = candidate
+            entry = _comparison_entry(comparison, 0.9, "numeric-outparam")
+            _fill_return_retarget(candidate, entry, mem.value)
 
 
 def merge_temporal_comparisons(
