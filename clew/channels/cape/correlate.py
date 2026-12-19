@@ -851,6 +851,17 @@ def _predicate_clean(text: str, operator: str, comparand: str) -> bool:
     return False
 
 
+def _cstring(operand):
+    """The C-string prefix of a captured comparison operand, up to the first NUL.
+
+    The client captures a fixed buffer window, so a string operand comes back as
+    the string, its NUL terminator, then trailing buffer bytes. A candidate's
+    observed value is the clean C-string, so an exact match against the whole
+    operand always fails. Returns a non-string operand unchanged.
+    """
+    return operand.split("\x00", 1)[0] if isinstance(operand, str) else operand
+
+
 def _forbidden_predicates(comparisons: list[dict], observed: str) -> list[tuple[str, str]] | None:
     """The string checks the buffer value was put through, as (operator, comparand).
 
@@ -864,10 +875,24 @@ def _forbidden_predicates(comparisons: list[dict], observed: str) -> list[tuple[
     for comparison in comparisons:
         a = comparison.get("cmp_operand_a")
         b = comparison.get("cmp_operand_b")
-        if observed == a:
-            comparand, buffer_is_haystack = b, True
-        elif observed == b:
-            comparand, buffer_is_haystack = a, False
+        # Use each operand's C-string prefix, case insensitively, on both sides.
+        # The client over-captures every operand (string + NUL + trailing bytes
+        # of adjacent memory), so the real value of a comparison operand is its
+        # C-string prefix. This matters twice: the observed value only matches on
+        # the prefix, not the trailing garbage, and the comparand only fires the
+        # predicate on the prefix -- a path check whose needle is "\SAMPLE" comes
+        # back as "\SAMPLE\x00\VIRUS\x00..." (the blocklist stored contiguously),
+        # and testing containment of that whole blob reads as clean when the real
+        # needle "\SAMPLE" is present. Samples also routinely upper/lower-case a
+        # value before comparing (the filename checks do), so the match is case
+        # insensitive, mirroring the fill side (_predicate_clean) and Windows
+        # string checks themselves.
+        ca, cb = _cstring(a), _cstring(b)
+        folded = observed.casefold()
+        if isinstance(ca, str) and folded == ca.casefold():
+            comparand, buffer_is_haystack = cb, True
+        elif isinstance(cb, str) and folded == cb.casefold():
+            comparand, buffer_is_haystack = ca, False
         else:
             continue
         operator = comparison.get("comparison_operator")

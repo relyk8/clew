@@ -1328,3 +1328,35 @@ def test_numeric_outparam_arity_bound_drops_slots_past_real_args():
                   calls=[call], comparisons=[comparison])
     correlate_trace(record, trace)
     assert [c for c in record["candidates"] if c.get("parameter_index") == 7] == []
+
+
+def test_overcaptured_string_operand_still_matches_and_retargets():
+    """The client over-captures a comparison operand (string + NUL + trailing
+    buffer bytes), while the candidate's observed value is the clean C-string.
+    An exact match would miss the firing check and emit no retarget; matching on
+    the operand's C-string prefix sees the check and retargets the buffer to a
+    value that clears it."""
+    from clew.channels.cape.correlate import (
+        _fill_outparam_retarget,
+        _forbidden_predicates,
+    )
+
+    comparisons = [{"cmp_operand_a": "VBOX HARDDISK\x00\x00\x91trailing",
+                    "cmp_operand_b": "VBOX", "comparison_operator": "contains"}]
+    assert _forbidden_predicates(comparisons, "VBOX HARDDISK") == [("contains", "VBOX")]
+    cand = {"candidate_values": [{"value": "VBOX HARDDISK", "retarget_to": None}]}
+    _fill_outparam_retarget(cand, comparisons)
+    rt = cand["candidate_values"][0]["retarget_to"]
+    assert rt is not None and "VBOX" not in rt
+
+
+def test_clean_string_outparam_needs_no_retarget():
+    """A buffer whose observed value does not trip its check is left alone -- a
+    real disk model checked for 'VBOX' passes, so there is nothing to force."""
+    from clew.channels.cape.correlate import _fill_outparam_retarget
+
+    comparisons = [{"cmp_operand_a": "SAMSUNG MZ76E120\x00\x00", "cmp_operand_b": "VBOX",
+                    "comparison_operator": "contains"}]
+    cand = {"candidate_values": [{"value": "SAMSUNG MZ76E120", "retarget_to": None}]}
+    _fill_outparam_retarget(cand, comparisons)
+    assert cand["candidate_values"][0]["retarget_to"] is None
