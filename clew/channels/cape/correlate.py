@@ -573,6 +573,13 @@ def merge_observed_calls(
         for param_index, value in _observed_values(call):
             if value is None:
                 continue
+            arity = _OUTPARAM_ARITY.get(call.api)
+            if param_index >= 0 and arity is not None and param_index >= arity:
+                # A slot at/beyond the API's real arg count is stack garbage the
+                # client over-captured (-nargs=8), not a parameter. Same bound
+                # the numeric out-param recovery applies; applied here it stops a
+                # garbage stack string becoming a bogus string out-param.
+                continue
             key = (matched if matched is not None else site, param_index, value)
             if key in seen:
                 continue
@@ -1030,6 +1037,33 @@ _OUTPARAM_ARITY: dict[str, int] = {
     "gethostbyname": 1, "bind": 3, "listen": 2, "accept": 3, "sendto": 6, "recvfrom": 6,
     "closesocket": 1, "ioctlsocket": 3, "select": 5, "setsockopt": 5, "getsockopt": 5,
     "WSASocketW": 6,
+    # Return-only / low-arity APIs the client still over-captures into high
+    # slots. Without a bound, a stack string (a filename, an API name) read out
+    # of the extra slots becomes a bogus string out-param on a function that has
+    # no such parameter -- e.g. a filename landing on GetModuleHandleA "slot 5".
+    "GetModuleHandleA": 1, "GetModuleHandleW": 1,
+    "GetModuleHandleExA": 3, "GetModuleHandleExW": 3,
+    "GetTickCount": 0, "GetTickCount64": 0, "IsDebuggerPresent": 0,
+    "IsNativeVhdBoot": 1, "FindWindowA": 2, "FindWindowW": 2,
+    "WNetGetProviderNameA": 3, "WNetGetProviderNameW": 3,
+    # Remainder of the clew target set (clew.tiers.TARGET_ENV_APIS), so every
+    # API clew forces is bounded, not just the ones seen as junk on one sample.
+    # Win32 prototype arg counts; out-param slots sit within these.
+    "CreateFileA": 7, "CreateFileW": 7,
+    "FindWindowExA": 4, "FindWindowExW": 4,
+    "GetForegroundWindow": 0, "GetKeyboardLayout": 1,
+    "GetLocalTime": 1, "GetSystemTime": 1,
+    "GetModuleFileNameExA": 4, "GetModuleFileNameExW": 4,
+    "GetProcessImageFileNameA": 3, "GetProcessImageFileNameW": 3,
+    "GetSystemDefaultLCID": 0, "GetUserDefaultLCID": 0,
+    "GetUserNameExW": 3, "GetWindowTextA": 3, "GetWindowTextW": 3,
+    "InternetGetConnectedState": 2, "IsProcessorFeaturePresent": 1,
+    "K32GetModuleBaseNameA": 4, "K32GetModuleBaseNameW": 4,
+    "NtCreateFile": 11, "NtOpenKey": 3, "NtQueryValueKey": 6,
+    "QueryFullProcessImageNameW": 4,
+    "RegEnumKeyA": 4, "RegEnumKeyW": 4, "RegEnumKeyExA": 8,
+    "RegOpenKeyA": 3, "RegOpenKeyW": 3,
+    "Sleep": 1, "SleepEx": 2, "timeGetTime": 0,
 }
 
 
