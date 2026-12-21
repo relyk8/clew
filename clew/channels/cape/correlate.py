@@ -1208,6 +1208,15 @@ def merge_temporal_comparisons(
 
         site = rebase(call.site, module_base, image_base)
         matched = match_call_site(site, call_site_vas)
+        if matched is None and site in call_site_vas:
+            # A runtime-created candidate (an observed call the static pass never
+            # enumerated) sits at the EXACT call site, not 2-7 bytes above it the
+            # way an enumerated return address does, so match_call_site -- which
+            # only scans below -- never finds it. Without this, a comparison can
+            # never bind to an observed-only return candidate, which is most of
+            # the environment gates. Temporal adjacency plus _fill_return_retarget's
+            # own guard keep this clear of the fabrication a331863 closed.
+            matched = site
         if matched is None:
             continue
         # The check is on what the call produced, so it belongs to the
