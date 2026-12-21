@@ -694,6 +694,9 @@ def correlate_trace(
     # string comparisons, and numeric fields from the captured buffer bytes.
     _recover_string_outparams(record, trace)
     _recover_numeric_outparams(record, trace, module_base=base, image_base=image_base)
+    # Last: polar-return APIs (bool/handle/status) have no comparand to derive, so
+    # offer both outcomes as candidates from the return type itself.
+    _fill_return_polarity(record)
     return record
 
 
@@ -821,6 +824,119 @@ def _fill_return_retarget(candidate: dict, top: dict, retval: int | None) -> Non
         if entry.get("value") == retval and entry.get("retarget_to") is None:
             entry["retarget_to"] = does_not_fire
             return
+
+
+# api -> (data_type, pass_value, fail_value). A "polar" return has exactly two
+# meaningful outcomes -- a BOOL success/failure, a handle null-vs-non-null, an
+# NTSTATUS or registry error success-vs-fail -- so the two forcing values are a
+# logical consequence of the return TYPE, not a comparand clew can read from the
+# binary. clew emits BOTH outcomes as candidates and lets the model pick. The
+# values deliberately duplicate the no-clew flip table: FlipSource stays the
+# no-clew baseline arm, and clew carries its own polar values so the clew arm is
+# self-sufficient and never borrows FlipSource's generic string/int entries.
+# Value-typed gates (a specific string or number the check matches, e.g. a sandbox
+# username) are NOT here -- those have no polarity and clew derives them.
+_RETURN_POLARITY: dict[str, tuple[str, int, int]] = {
+    "CheckRemoteDebuggerPresent": ("bool", 1, 0),
+    "CreateFileA": ("handle", 256, 4294967295),
+    "CreateFileW": ("handle", 256, 4294967295),
+    "CreateMutexA": ("handle", 256, 0),
+    "CreateMutexW": ("handle", 256, 0),
+    "DeviceIoControl": ("bool", 1, 0),
+    "EnumDisplayDevicesW": ("bool", 1, 0),
+    "FindFirstFileA": ("handle", 256, 4294967295),
+    "FindFirstFileW": ("handle", 256, 4294967295),
+    "FindNextFileA": ("bool", 1, 0),
+    "FindNextFileW": ("bool", 1, 0),
+    "FindWindowA": ("handle", 65536, 0),
+    "FindWindowExA": ("handle", 65536, 0),
+    "FindWindowExW": ("handle", 65536, 0),
+    "FindWindowW": ("handle", 65536, 0),
+    "GetAdaptersAddresses": ("dword", 0, 111),
+    "GetAdaptersInfo": ("dword", 0, 111),
+    "GetComputerNameA": ("bool", 1, 0),
+    "GetComputerNameExA": ("bool", 1, 0),
+    "GetComputerNameExW": ("bool", 1, 0),
+    "GetComputerNameW": ("bool", 1, 0),
+    "GetCursorPos": ("bool", 1, 0),
+    "GetDiskFreeSpaceExA": ("bool", 1, 0),
+    "GetDiskFreeSpaceExW": ("bool", 1, 0),
+    "GetFileAttributesA": ("dword", 128, 4294967295),
+    "GetFileAttributesExA": ("bool", 1, 0),
+    "GetFileAttributesExW": ("bool", 1, 0),
+    "GetFileAttributesW": ("dword", 128, 4294967295),
+    "GetForegroundWindow": ("handle", 65536, 0),
+    "GetModuleHandleA": ("handle", 268435456, 0),
+    "GetModuleHandleW": ("handle", 268435456, 0),
+    "GetSystemFirmwareTable": ("dword", 64, 0),
+    "GetUserNameA": ("bool", 1, 0),
+    "GetUserNameExW": ("bool", 1, 0),
+    "GetUserNameW": ("bool", 1, 0),
+    "GetVolumeInformationA": ("bool", 1, 0),
+    "GetVolumeInformationW": ("bool", 1, 0),
+    "GlobalMemoryStatusEx": ("bool", 1, 0),
+    "InternetGetConnectedState": ("bool", 1, 0),
+    "IsDebuggerPresent": ("bool", 1, 0),
+    "IsNativeVhdBoot": ("bool", 1, 0),
+    "IsProcessorFeaturePresent": ("bool", 1, 0),
+    "NtCreateFile": ("ntstatus", 0, 3221225524),
+    "NtOpenKey": ("ntstatus", 0, 3221225524),
+    "NtQueryDirectoryObject": ("ntstatus", 0, 3221225524),
+    "NtQueryInformationProcess": ("ntstatus", 0, 3221225524),
+    "NtQuerySystemInformation": ("ntstatus", 0, 3221225524),
+    "NtQueryValueKey": ("ntstatus", 0, 3221225524),
+    "Process32First": ("bool", 1, 0),
+    "Process32FirstW": ("bool", 1, 0),
+    "Process32Next": ("bool", 1, 0),
+    "Process32NextW": ("bool", 1, 0),
+    "QueryFullProcessImageNameW": ("bool", 1, 0),
+    "QueryPerformanceCounter": ("bool", 1, 0),
+    "RegEnumKeyA": ("lstatus", 0, 259),
+    "RegEnumKeyExA": ("lstatus", 0, 259),
+    "RegEnumKeyExW": ("lstatus", 0, 259),
+    "RegEnumKeyW": ("lstatus", 0, 259),
+    "RegOpenKeyA": ("lstatus", 0, 2),
+    "RegOpenKeyExA": ("lstatus", 0, 2),
+    "RegOpenKeyExW": ("lstatus", 0, 2),
+    "RegOpenKeyW": ("lstatus", 0, 2),
+    "RegQueryValueExA": ("lstatus", 0, 2),
+    "RegQueryValueExW": ("lstatus", 0, 2),
+    "SetupDiGetDeviceRegistryPropertyW": ("bool", 1, 0),
+    "WNetGetProviderNameA": ("dword", 0, 1200),
+}
+
+
+def _fill_return_polarity(record: dict) -> None:
+    """Offer both polar outcomes as candidates for a wrapped polar-return API.
+
+    For a return candidate whose API is in `_RETURN_POLARITY`, tag it with its
+    `data_type` and add a candidate_value for each polarity the call was not
+    already observed to return. This is the boolean/handle/status case that has
+    no comparand to derive -- the two forcing values come from the return type,
+    not the binary -- so clew proposes both and lets the model choose, rather than
+    leaving `retarget_to=None` and the gate silent.
+    """
+    for candidate in record.get("candidates", []):
+        if candidate.get("parameter_index") != -1:
+            continue
+        spec = _RETURN_POLARITY.get(candidate.get("api_name"))
+        if spec is None:
+            continue
+        data_type, *polarities = spec
+        candidate["data_type"] = data_type
+        values = candidate.setdefault("candidate_values", [])
+        observed = {e.get("value") for e in values}
+        already = {e.get("retarget_to") for e in values}
+        for target in polarities:
+            # Skip a polarity the call already returned (forcing it is a no-op)
+            # or one already present, so only the untaken outcome(s) are added.
+            if target in observed or target in already:
+                continue
+            entry = _value_entry(None)
+            entry["retarget_to"] = target
+            entry["represents"] = data_type
+            values.append(entry)
+            already.add(target)
 
 
 # Generic, benign seeds for a string out-parameter's clean value. A string field
