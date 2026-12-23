@@ -8,6 +8,7 @@ expects is the clearer regression guard against drifting from it.
 from __future__ import annotations
 
 from clew.channels.cape.drtrace_parse import (
+    CrashRecord,
     decode_hex_string,
     parse_drtrace_files,
     parse_drtrace_lines,
@@ -190,6 +191,28 @@ Q seq=3 something entirely else
     assert (trace.modules, trace.calls, trace.comparisons) == ([], [], [])
 
 
+def test_exception_record_parses_fields_and_tolerates_a_bare_anchor():
+    log = (
+        "X seq=30 T2224 code=0xc0000005 pc=0x0041b2f0 hooksite=0x0041a2f5 depth=0\n"
+        "X seq=31 T2224 code=0x80000003 pc=0x00000000 hooksite=0x0 depth=2\n"
+    )
+    trace = _parse(log)
+    assert trace.exceptions == [
+        CrashRecord(seq=30, tid=2224, code=0xC0000005, pc=0x0041B2F0,
+                    hooksite=0x0041A2F5, depth=0),
+        # hooksite 0 = no anchor seen yet; the host treats that as no reliable
+        # crash_offset rather than a spurious one.
+        CrashRecord(seq=31, tid=2224, code=0x80000003, pc=0x0, hooksite=0x0, depth=2),
+    ]
+
+
+def test_a_malformed_exception_record_is_dropped_not_crashing():
+    before = _parse("X seq=1 T1 code=0xc0000005 pc=0x1 hooksite=0x2 depth=0\n")
+    assert len(before.exceptions) == 1
+    bad = _parse("X seq=1 T1 code=notahex pc=0x1 hooksite=0x2 depth=0\n")
+    assert bad.exceptions == [] and bad.dropped == 1
+
+
 def test_a_string_containing_a_forged_record_cannot_inject_one():
     """Why the format hex-encodes strings. The sample controls these bytes; as
     literal text this payload would parse as an extra comparison record."""
@@ -281,6 +304,22 @@ def test_files_merge_and_sort_by_global_seq(tmp_path):
     trace = parse_drtrace_files(sorted(tmp_path.glob("drtrace.*.log")))
     assert [c.seq for c in trace.calls] == [10, 30]
     assert trace.main_module().name == "s.exe"
+
+
+def test_files_merge_carries_exception_records(tmp_path):
+    """The per-file merge must carry Trace.exceptions, not just calls/regions.
+    Exercised through parse_drtrace_files because parse_drtrace_lines skips the
+    merge, so a dropped field is invisible to a lines-only test."""
+    (tmp_path / "drtrace.1.modules.log").write_text(
+        f"M seq=1 base=0x400000 end=0x410000 name={_hex('s.exe')}\n"
+    )
+    (tmp_path / "drtrace.1.100.log").write_text(
+        "C seq=10 T100 api=CreateFileA site=0x401000\n"
+        "R seq=11 T100 api=CreateFileA site=0x401000 rv=0x0\n"
+        "X seq=20 T100 code=0xc0000005 pc=0x401480 hooksite=0x40100b depth=0\n"
+    )
+    trace = parse_drtrace_files(sorted(tmp_path.glob("drtrace.*.log")))
+    assert [(e.seq, e.code, e.pc) for e in trace.exceptions] == [(20, 0xC0000005, 0x401480)]
 
 
 def test_record_cap_is_a_budget_across_files_not_per_file(tmp_path):

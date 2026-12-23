@@ -70,6 +70,17 @@ _A_RE = re.compile(
 # this call site is in, resolved with the table as it stood at the call.
 _RGN_RE = re.compile(r"\brgn=(\d+)\+(0x[0-9a-fA-F]+)\b")
 
+# Crash/exception record (client X): the sample faulted. Observe-only -- the
+# client logs every exception and the host decides which one is terminal. `code`
+# is the exception code, `pc` the fault address, `hooksite` the return address of
+# the most recent hooked call on the thread (the crash_offset anchor, 0 if none),
+# and `depth` the inflight depth at the fault (0 = after the hooked call
+# returned, the common forced-value case; >0 = still inside a hooked call).
+_X_RE = re.compile(
+    r"^X\s+seq=(\d+)\s+T(\d+)\s+code=(0x[0-9a-fA-F]+)\s+pc=(0x[0-9a-fA-F]+)"
+    r"\s+hooksite=(0x[0-9a-fA-F]+)\s+depth=(\d+)\s*$"
+)
+
 # The region table saturated; every later region is untracked.
 # Every decimal capture that reaches `int()` is digit-bounded.
 #
@@ -341,6 +352,27 @@ class StringComparison:
     operand_b: str
 
 
+@dataclass(frozen=True)
+class CrashRecord:
+    """One application exception the client logged (record X). Observe-only.
+
+    `code` is the Win32 exception code, `pc` the fault address, `hooksite` the
+    return address of the most recent hooked call on the thread (the anchor the
+    host measures crash_offset from, 0 when none was seen), and `depth` the
+    inflight depth at the fault: 0 means the fault happened after the hooked call
+    returned (the common forced-return case), >0 means a hooked call was still
+    open. The client cannot tell a terminal fault from one the sample's SEH
+    handles, so it logs every exception and the host decides terminality.
+    """
+
+    seq: int
+    tid: int
+    code: int
+    pc: int
+    hooksite: int
+    depth: int
+
+
 @dataclass
 class Trace:
     """Everything one drtrace run produced."""
@@ -348,6 +380,9 @@ class Trace:
     modules: list[ModuleRecord] = field(default_factory=list)
     calls: list[ApiCall] = field(default_factory=list)
     comparisons: list[CmpRecord] = field(default_factory=list)
+    # Application exceptions the client logged (record X). Observe-only: every
+    # exception is recorded and the host decides which is a terminal crash.
+    exceptions: list[CrashRecord] = field(default_factory=list)
     # Captured string comparisons (client SCMP records), bound to out-parameter
     # candidates by call site in correlate_trace and consumed by string recovery.
     string_comparisons: list[StringComparison] = field(default_factory=list)
@@ -790,6 +825,24 @@ def parse_drtrace_lines(
                     )
             continue
 
+        if head == "X":
+            m = _X_RE.match(stripped)
+            if m:
+                trace.exceptions.append(
+                    CrashRecord(
+                        seq=int(m.group(1)),
+                        tid=int(m.group(2)),
+                        code=int(m.group(3), 16),
+                        pc=int(m.group(4), 16),
+                        hooksite=int(m.group(5), 16),
+                        depth=int(m.group(6)),
+                    )
+                )
+                total += 1
+            else:
+                trace.dropped += 1
+            continue
+
         record = parse_comparison_line(stripped)
         if record is not None:
             trace.comparisons.append(record)
@@ -912,6 +965,7 @@ def parse_drtrace_files(paths: Iterable[Path], max_records: int | None = None) -
         merged.string_comparisons.extend(part.string_comparisons)
         merged.blocks.extend(part.blocks)
         merged.regions.extend(part.regions)
+        merged.exceptions.extend(part.exceptions)
         if part.rgn_capped is not None:
             merged.rgn_capped = max(merged.rgn_capped or 0, part.rgn_capped)
         merged.rgn_ambiguous |= part.rgn_ambiguous
