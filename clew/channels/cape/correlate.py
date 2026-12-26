@@ -497,7 +497,19 @@ def _new_candidate(csva: int, api: str, param_index: int, value, function_va: st
     `function_va` is null rather than absent when it cannot be determined: the
     consumer gets a uniform shape, and null says "no answer" where a missing key
     would just look like a different kind of record.
+
+    A negative `csva` is a caller bug, not a value to render: a PC that rebased
+    below the sample's module base is a foreign-process call that should have been
+    filtered before candidacy. `f"0x{csva:08x}"` would write "0x-..." which the
+    same module cannot parse back, so this fails loud here instead of as an opaque
+    int() error at the next merge.
     """
+    if csva < 0:
+        raise ValueError(
+            f"negative call_site_va {csva} for {api}: a PC rebased below the "
+            "sample's module base, a foreign-process call that must be filtered "
+            "before candidacy rather than rendered"
+        )
     return {
         "call_site_va": f"0x{csva:08x}",
         "function_va": function_va,

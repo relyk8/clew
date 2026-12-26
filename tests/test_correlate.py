@@ -1360,3 +1360,14 @@ def test_clean_string_outparam_needs_no_retarget():
     cand = {"candidate_values": [{"value": "SAMSUNG MZ76E120", "retarget_to": None}]}
     _fill_outparam_retarget(cand, comparisons)
     assert cand["candidate_values"][0]["retarget_to"] is None
+
+
+def test_new_candidate_rejects_a_negative_call_site_va():
+    """A PC that rebased below the sample's module base is a foreign-process call
+    that must be filtered before candidacy, not rendered: f"0x{csva:08x}" would
+    write a '0x-...' literal the next merge cannot parse back, so a negative fails
+    loud at its source instead of as an opaque int() error downstream."""
+    from clew.channels.cape.correlate import _new_candidate
+
+    with pytest.raises(ValueError, match="negative call_site_va"):
+        _new_candidate(-0x2AF000, "IsDebuggerPresent", -1, 0, None)
