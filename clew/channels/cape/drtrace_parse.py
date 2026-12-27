@@ -350,6 +350,10 @@ class StringComparison:
     operator: str
     operand_a: str
     operand_b: str
+    # Stamped from the log header like the other record types. A merged
+    # multi-process trace holds every process's SCMP records; scoping needs the
+    # owning process to drop a child's string checks before recovery binds them.
+    pid: int | None = None
 
 
 @dataclass(frozen=True)
@@ -464,15 +468,19 @@ class Trace:
         own = [m for m in self.modules if not _is_instrumentation(m.name)]
         if sample_name:
             wanted = sample_name.lower()
-            for m in own:
-                if m.name and m.name.lower() == wanted:
-                    return m
-            # A named sample that is absent from the table is not an invitation
-            # to guess. Falling through to a positional pick returns a child
-            # process's executable instead: a name miss resolving to a service
-            # binary while the real sample sits elsewhere makes
-            # resolve_module_base rebase every pc in the trace by that delta.
-            return None
+            matches = [m for m in own if m.name and m.name.lower() == wanted]
+            if not matches:
+                # A named sample absent from the table is not an invitation to
+                # guess. A positional pick returns a child process's executable
+                # instead, and resolve_module_base then rebases every pc in the
+                # trace by that delta.
+                return None
+            # Several processes can share the submitted name: a self-spawn runs
+            # the same binary under a new pid. The submitted target is launched
+            # before any child it spawns, so it holds the lower pid. Pick that,
+            # deterministically. The list order is merge/filename order (lexical
+            # pid), which can put a longer-pid child first and invert attribution.
+            return min(matches, key=lambda m: m.pid if m.pid is not None else float("inf"))
         exes = [m for m in own if m.name and m.name.lower().endswith(".exe")]
         # Exactly one, or nothing. "DR reports the main executable first" holds
         # within a process and does not survive the merge across processes: a
@@ -883,6 +891,7 @@ def parse_drtrace_lines(
         trace.blocks[:] = [replace(b, pid=pid) for b in trace.blocks]
         trace.regions[:] = [replace(r, pid=pid) for r in trace.regions]
         trace.exceptions[:] = [replace(e, pid=pid) for e in trace.exceptions]
+        trace.string_comparisons[:] = [replace(s, pid=pid) for s in trace.string_comparisons]
 
     if forwarder_hops:
         logger.debug(
