@@ -381,6 +381,21 @@ class CrashRecord:
     pid: int | None = None
 
 
+_SPAWN_APIS = ("createprocess", "shellexecute", "winexec")
+
+
+def _is_spawn_call(api: str) -> bool:
+    """Whether an API name creates a process (so its caller is a parent).
+
+    Matches CreateProcess[Internal|AsUser][W|A], ShellExecute[Ex][W|A] and
+    WinExec as substrings, covering the common process-creation routes. A
+    target that spawns only through a route not listed here goes unrecognised,
+    which main_module handles by falling back to the lowest pid.
+    """
+    low = api.lower()
+    return any(marker in low for marker in _SPAWN_APIS)
+
+
 @dataclass
 class Trace:
     """Everything one drtrace run produced."""
@@ -475,12 +490,23 @@ class Trace:
                 # instead, and resolve_module_base then rebases every pc in the
                 # trace by that delta.
                 return None
-            # Several processes can share the submitted name: a self-spawn runs
-            # the same binary under a new pid. The submitted target is launched
-            # before any child it spawns, so it holds the lower pid. Pick that,
-            # deterministically. The list order is merge/filename order (lexical
-            # pid), which can put a longer-pid child first and invert attribution.
-            return min(matches, key=lambda m: m.pid if m.pid is not None else float("inf"))
+            if len(matches) == 1:
+                return matches[0]
+            # Several processes share the submitted name: a self-spawn runs the
+            # same binary under a new pid, so one of these is the submitted target
+            # and the rest are copies it launched. The target is the parent, and a
+            # parent is a process that calls a process-creation API; a copy does
+            # not spawn the process above it. Pid order does NOT identify the
+            # parent: Windows reuses pids, so a copy can hold a lower pid than the
+            # target, which measurement found to be the common case rather than
+            # the exception. Prefer a same-named process seen to spawn; fall back
+            # to the lowest pid only when none is, since the target may spawn
+            # through an API not wrapped here or before instrumentation attaches.
+            spawners = {
+                c.pid for c in self.calls if c.pid is not None and _is_spawn_call(c.api)
+            }
+            pool = [m for m in matches if m.pid in spawners] or matches
+            return min(pool, key=lambda m: m.pid if m.pid is not None else float("inf"))
         exes = [m for m in own if m.name and m.name.lower().endswith(".exe")]
         # Exactly one, or nothing. "DR reports the main executable first" holds
         # within a process and does not survive the merge across processes: a
