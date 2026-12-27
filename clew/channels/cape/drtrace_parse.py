@@ -381,19 +381,21 @@ class CrashRecord:
     pid: int | None = None
 
 
-_SPAWN_APIS = ("createprocess", "shellexecute", "winexec")
+# The Win32 process-creation routes the drtrace client wraps, confirmed against
+# the corpus: CreateProcess[W|A], ShellExecute[Ex][W|A], WinExec. The Nt/Rtl
+# layer is not wrapped. The match anchors at the start of the name rather than
+# as a substring, so it still catches future CreateProcess*/ShellExecute* suffix
+# variants but excludes a lookalike like RtlCreateProcessParameters, which does
+# NOT create a process and as a substring match would mark a non-parent a
+# spawner. A genuine route not covered here goes unrecognised, which main_module
+# handles by falling back to the lowest pid.
+_SPAWN_API_PREFIXES = ("createprocess", "shellexecute", "winexec")
 
 
 def _is_spawn_call(api: str) -> bool:
-    """Whether an API name creates a process (so its caller is a parent).
-
-    Matches CreateProcess[Internal|AsUser][W|A], ShellExecute[Ex][W|A] and
-    WinExec as substrings, covering the common process-creation routes. A
-    target that spawns only through a route not listed here goes unrecognised,
-    which main_module handles by falling back to the lowest pid.
-    """
+    """Whether an API name creates a process, so its caller is a parent."""
     low = api.lower()
-    return any(marker in low for marker in _SPAWN_APIS)
+    return any(low.startswith(prefix) for prefix in _SPAWN_API_PREFIXES)
 
 
 @dataclass
