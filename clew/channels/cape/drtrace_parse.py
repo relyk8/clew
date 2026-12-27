@@ -371,6 +371,10 @@ class CrashRecord:
     pc: int
     hooksite: int
     depth: int
+    # Stamped from the log header like every other record (the end-of-parse
+    # loop). A fault in a merged multi-process trace must be attributable to the
+    # process that took it, or a child's crash reads as the sample's.
+    pid: int | None = None
 
 
 @dataclass
@@ -878,6 +882,7 @@ def parse_drtrace_lines(
         trace.comparisons[:] = [replace(r, pid=pid) for r in trace.comparisons]
         trace.blocks[:] = [replace(b, pid=pid) for b in trace.blocks]
         trace.regions[:] = [replace(r, pid=pid) for r in trace.regions]
+        trace.exceptions[:] = [replace(e, pid=pid) for e in trace.exceptions]
 
     if forwarder_hops:
         logger.debug(

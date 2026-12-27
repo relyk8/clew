@@ -1371,3 +1371,25 @@ def test_new_candidate_rejects_a_negative_call_site_va():
 
     with pytest.raises(ValueError, match="negative call_site_va"):
         _new_candidate(-0x2AF000, "IsDebuggerPresent", -1, 0, None)
+
+
+def test_merge_observed_calls_excludes_a_foreign_process_call():
+    """A child process sharing the sample's preferred base has calls whose sites
+    fall inside the sample module's extent. Containment alone would merge them
+    onto the sample; the pid scope must drop a conflicting process's call."""
+    from clew.channels.cape.correlate import correlate_trace
+    from clew.channels.cape.drtrace_parse import ApiCall, ModuleRecord, Trace
+
+    modules = [
+        ModuleRecord(seq=1, base=0x400000, end=0x410000, name="s.exe", pid=100),
+        ModuleRecord(seq=1, base=0x400000, end=0x410000, name="child.exe", pid=200),
+    ]
+    # A child-process call whose site is numerically inside s.exe's extent.
+    calls = [ApiCall(seq=1, tid=1, api="GetModuleHandleW", site=0x407abc,
+                     return_seq=2, retval=0, pid=200)]
+    trace = Trace(modules=modules, calls=calls, comparisons=[], blocks=[])
+    record = {"candidates": [], "sample_path": "s.exe"}
+
+    out = correlate_trace(record, trace, module_base=0x400000)
+    vas = [c["call_site_va"] for c in out["candidates"]]
+    assert not any("407abc" in v for v in vas)

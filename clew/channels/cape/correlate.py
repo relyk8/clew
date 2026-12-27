@@ -578,7 +578,10 @@ def merge_observed_calls(
         site = rebase(call.site, module_base, image_base)
         matched = match_call_site(site, call_site_vas)
         # Scoped on the raw runtime address: the module table is in runtime space.
-        in_sample = sample_module is None or sample_module.contains(call.site)
+        in_sample = sample_module is None or (
+            sample_module.contains(call.site)
+            and (call.pid is None or sample_module.pid is None or call.pid == sample_module.pid)
+        )
         if matched is None and not in_sample:
             foreign_sites.add(call.site)
             continue
